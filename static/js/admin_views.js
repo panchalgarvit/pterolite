@@ -182,6 +182,7 @@ export function renderAdminServers() {
                     <td>${s.suspended ? `<span class="status-pill status-suspended">Suspended</span>` : statusPill(s.status)}</td>
                     <td class="flex-row">
                       <button class="btn btn-sm admin-open-srv" data-id="${s.id}">Console</button>
+                      <button class="btn btn-sm srv-edit-btn" data-id="${s.id}">${icons.sliders(13)} Edit</button>
                       <button class="btn btn-warning btn-sm srv-susp-btn" data-id="${s.id}" data-susp="${s.suspended ? "1" : "0"}">${s.suspended ? "Unsuspend" : "Suspend"}</button>
                       <button class="btn btn-danger btn-sm srv-del-btn" data-id="${s.id}">${icons.trash(13)}</button>
                     </td>
@@ -600,6 +601,9 @@ export function bindAdminEvents(navigateFn, loadRouteFn, onRefreshShell) {
         e.preventDefault();
         navigateFn("server-detail", { serverId: el.getAttribute("data-id") });
       };
+    });
+    document.querySelectorAll(".srv-edit-btn").forEach((b) => {
+      b.onclick = () => openEditServerModal(Number(b.getAttribute("data-id")), loadRouteFn);
     });
     document.querySelectorAll(".srv-susp-btn").forEach((b) => {
       b.onclick = async () => {
@@ -1056,5 +1060,82 @@ function openCreateServerModal(loadRouteFn) {
     toast("Server provisioned!");
     closeModal();
     loadRouteFn();
+  };
+}
+
+async function openEditServerModal(serverId, loadRouteFn) {
+  const s = (state.cache.servers || []).find((x) => x.id === serverId);
+  if (!s) return;
+  const allocRes = await api(`/api/admin/nodes/${s.node_id}/allocations`);
+  const freeOrMine = (allocRes.allocations || []).filter((a) => !a.server_id || a.server_id === s.id);
+  const currentAllocId = s.primary_allocation?.id || "";
+
+  showModal(
+    `Edit Server — ${s.name}`,
+    `
+      <form id="edit-srv-form">
+        <div class="grid-2">
+          <div class="form-group">
+            <label class="form-label">Server Name</label>
+            <input class="input" id="es-name" value="${esc(s.name)}" required />
+          </div>
+          <div class="form-group">
+            <label class="form-label">Subdomain</label>
+            <div class="flex-row">
+              <input class="input mono" id="es-subdomain" value="${esc(s.subdomain || "")}" style="flex:1" required />
+              <span class="mono muted">.${esc(s.public_domain || state.meta?.public_domain || "rainyclouds.sryze.cc")}</span>
+            </div>
+          </div>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Port Allocation (on ${esc(s.node_name)})</label>
+          <select class="select mono" id="es-alloc">
+            ${freeOrMine
+              .map(
+                (a) =>
+                  `<option value="${a.id}" ${a.id === currentAllocId ? "selected" : ""}>Port ${a.port}${a.id === currentAllocId ? " (Current)" : ""}</option>`
+              )
+              .join("")}
+          </select>
+        </div>
+        <div class="grid-3">
+          <div class="form-group">
+            <label class="form-label">Memory (MB)</label>
+            <input class="input" type="number" id="es-mem" value="${s.memory_mb}" required />
+          </div>
+          <div class="form-group">
+            <label class="form-label">Disk (MB)</label>
+            <input class="input" type="number" id="es-disk" value="${s.disk_mb}" required />
+          </div>
+          <div class="form-group">
+            <label class="form-label">CPU Limit (%)</label>
+            <input class="input" type="number" id="es-cpu" value="${s.cpu_limit}" required />
+          </div>
+        </div>
+        <button class="btn btn-primary" type="submit">Save & Sync DNS</button>
+      </form>
+    `
+  );
+  document.getElementById("edit-srv-form").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const allocVal = document.getElementById("es-alloc").value;
+      const res = await api(`/api/admin/servers/${s.id}`, {
+        method: "PUT",
+        body: {
+          name: document.getElementById("es-name").value,
+          subdomain: document.getElementById("es-subdomain").value,
+          allocation_id: allocVal ? Number(allocVal) : undefined,
+          memory_mb: Number(document.getElementById("es-mem").value),
+          disk_mb: Number(document.getElementById("es-disk").value),
+          cpu_limit: Number(document.getElementById("es-cpu").value),
+        },
+      });
+      toast(res.dns_sync?.synced ? `Updated & SRV synced → ${res.dns_sync.fqdn}` : "Server updated!");
+      closeModal();
+      loadRouteFn();
+    } catch (err) {
+      toast(err.message, "err");
+    }
   };
 }

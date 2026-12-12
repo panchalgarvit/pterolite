@@ -2465,17 +2465,50 @@ class ApiRouter:
                     disk_mb = int(body.get("disk_mb") or srv["disk_mb"])
                     cpu_limit = int(body.get("cpu_limit") or srv["cpu_limit"])
                     suspended = 1 if body.get("suspended", srv["suspended"]) else 0
+
+                    settings = _get_panel_settings(self.db)
+                    pub_domain = (settings.get("public_domain") or "").strip().lower().rstrip(".")
+                    new_sub = srv.get("subdomain") or ""
+                    if "subdomain" in body:
+                        raw_sub = str(body.get("subdomain") or "").strip().lower().rstrip(".")
+                        if pub_domain and raw_sub.endswith(f".{pub_domain}"):
+                            raw_sub = raw_sub[: -(len(pub_domain) + 1)].strip(".")
+                        if not raw_sub or not SUBDOMAIN_LABEL_RE.match(raw_sub):
+                            return err("Subdomain must be 1-32 lowercase letters, numbers, or hyphens", 400)
+                        new_sub = raw_sub
+
+                    new_alloc_id = body.get("allocation_id")
                     with self.db.write() as conn:
+                        if new_sub:
+                            dup = conn.execute(
+                                "SELECT id FROM servers WHERE LOWER(subdomain) = LOWER(?) AND id != ?",
+                                (new_sub, sid),
+                            ).fetchone()
+                            if dup:
+                                return err(f"Subdomain '{new_sub}' is already in use", 409)
+                        if new_alloc_id:
+                            target_alloc = conn.execute(
+                                "SELECT id, server_id FROM allocations WHERE id = ? AND node_id = ?",
+                                (int(new_alloc_id), srv["node_id"]),
+                            ).fetchone()
+                            if not target_alloc:
+                                return err("Allocation does not belong to server's node", 400)
+                            if target_alloc["server_id"] not in (None, sid):
+                                return err("Selected allocation is already assigned to another server", 409)
+                            conn.execute("UPDATE allocations SET server_id = NULL WHERE server_id = ?", (sid,))
+                            conn.execute("UPDATE allocations SET server_id = ? WHERE id = ?", (sid, int(new_alloc_id)))
+
                         conn.execute(
                             """
                             UPDATE servers SET name=?, description=?, owner_id=?, memory_mb=?,
-                                               disk_mb=?, cpu_limit=?, suspended=?, updated_at=?
+                                               disk_mb=?, cpu_limit=?, suspended=?, subdomain=?, updated_at=?
                             WHERE id=?
                             """,
-                            (name, desc, owner_id, memory_mb, disk_mb, cpu_limit, suspended, utc_now(), sid),
+                            (name, desc, owner_id, memory_mb, disk_mb, cpu_limit, suspended, new_sub, utc_now(), sid),
                         )
+                    dns_sync = _sync_server_dns(self.db, sid)
                     updated_srv, _ = get_server_access(self.db, user, sid)
-                    return ok({"server": _fetch_server_bundle(self.db, updated_srv, ["admin"], is_admin=True)})
+                    return ok({"server": _fetch_server_bundle(self.db, updated_srv, ["admin"], is_admin=True), "dns_sync": dns_sync})
 
                 if len(parts) == 3 and parts[2] == "suspend" and method == "POST":
                     susp = 1 if body.get("suspended", True) else 0
