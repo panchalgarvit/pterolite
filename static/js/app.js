@@ -1,17 +1,51 @@
-/** PteroLite SPA — Client & Admin Server Control Panel. */
+/** Rainy Clouds SPA — Nebula-Inspired Control Panel. */
 
-import { api, copyText, esc, fmtBytes, fmtDuration, fmtMb, fmtTime, toast } from "/js/api.js";
+import {
+  api,
+  cloudLogoSvg,
+  copyText,
+  esc,
+  fmtBytes,
+  fmtDuration,
+  fmtMb,
+  fmtTime,
+  initGlobalRipple,
+  initNebulaCanvas,
+  setParticlesEnabled,
+  svgGauge,
+  svgSparkline,
+  toast,
+} from "/js/api.js";
+
+const PREFS_KEY = "rainy_clouds_nebula_prefs";
+function loadPrefs() {
+  try {
+    return {
+      theme: "cyan",
+      motion: "normal",
+      blur: 18,
+      particles: true,
+      compact: false,
+      ...JSON.parse(localStorage.getItem(PREFS_KEY) || "{}"),
+    };
+  } catch {
+    return { theme: "cyan", motion: "normal", blur: 18, particles: true, compact: false };
+  }
+}
 
 const state = {
   user: null,
-  route: "servers", // servers | server-detail | account | admin-overview | admin-nodes | admin-servers | admin-users | admin-domains | admin-eggs | admin-activity
+  prefs: loadPrefs(),
+  route: "servers",
   authTab: "login",
+  serverFilter: "all",
+  serverSearch: "",
   selectedServerId: null,
-  serverTab: "console", // console | files | domains | startup | subusers | activity
+  serverTab: "console",
   filePath: "/",
   editingFile: null,
   consoleSource: null,
-  consoleLines: [],
+  memHistory: [0, 0, 0, 0, 0, 0, 0, 0],
   sidebarOpen: false,
   cache: {
     servers: [],
@@ -23,11 +57,23 @@ const state = {
     overview: null,
     activity: [],
     apiKeys: [],
+    schedules: [],
+    backups: [],
   },
 };
 
+function applyPrefs() {
+  const p = state.prefs;
+  document.documentElement.setAttribute("data-theme", p.theme);
+  document.documentElement.setAttribute("data-motion", p.motion);
+  document.documentElement.style.setProperty("--glass-blur", `${p.blur}px`);
+  setParticlesEnabled(p.particles);
+  localStorage.setItem(PREFS_KEY, JSON.stringify(p));
+}
+
 const appEl = document.getElementById("app");
 const modalRoot = document.getElementById("modal-root");
+const paletteRoot = document.getElementById("palette-root");
 
 function closeModal() {
   modalRoot.innerHTML = "";
@@ -63,7 +109,181 @@ function statusPill(status) {
   return `<span class="status-pill status-${esc(s)}"><span class="dot"></span>${esc(s)}</span>`;
 }
 
+// ======================================================================
+// Command Palette (Ctrl + K)
+// ======================================================================
+function openCommandPalette() {
+  if (!state.user) return;
+  const items = [
+    { label: "My Servers", hint: "Client Portal", action: () => navigate("servers") },
+    { label: "Account & API Keys", hint: "Profile & Tokens", action: () => navigate("account") },
+    { label: "Nebula Theme Customizer", hint: "Appearance & Rain", action: () => openThemeModal() },
+  ];
+  if (state.user.role === "admin") {
+    items.push(
+      { label: "Admin Overview", hint: "Cluster KPIs", action: () => navigate("admin-overview") },
+      { label: "Nodes & Node Linking", hint: "Daemon Hosts", action: () => navigate("admin-nodes") },
+      { label: "All Servers", hint: "Admin Provisioning", action: () => navigate("admin-servers") },
+      { label: "Users (Client & Admin)", hint: "Accounts", action: () => navigate("admin-users") },
+      { label: "Domains & Wildcards", hint: "DNS & Proxy", action: () => navigate("admin-domains") },
+      { label: "Eggs / Templates", hint: "Startups", action: () => navigate("admin-eggs") },
+      { label: "Global Audit Log", hint: "Activity", action: () => navigate("admin-activity") }
+    );
+  }
+  for (const s of state.cache.servers || []) {
+    items.push({
+      label: `Server: ${s.name}`,
+      hint: `${s.status} • ${s.node_name}`,
+      action: () => navigate("server-detail", { serverId: s.id }),
+    });
+  }
+
+  function renderPalette(q = "") {
+    const query = q.trim().toLowerCase();
+    const filtered = items.filter(
+      (i) => i.label.toLowerCase().includes(query) || i.hint.toLowerCase().includes(query)
+    );
+    paletteRoot.innerHTML = `
+      <div class="modal-backdrop" id="palette-backdrop">
+        <div class="palette-box">
+          <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px">
+            <span style="color:var(--accent);font-weight:800">⌘</span>
+            <input class="terminal-input" id="palette-input" value="${esc(q)}" placeholder="Jump to server, page, or Nebula theme..." autofocus style="padding:4px 0" />
+            <span class="kbd">ESC</span>
+          </div>
+          <div style="max-height:360px;overflow-y:auto">
+            ${
+              filtered.length
+                ? filtered
+                    .map(
+                      (it, idx) => `
+                  <div class="palette-item" data-pidx="${idx}">
+                    <strong>${esc(it.label)}</strong>
+                    <span class="muted" style="font-size:12px">${esc(it.hint)}</span>
+                  </div>
+                `
+                    )
+                    .join("")
+                : `<div style="padding:24px;text-align:center" class="muted">No matching commands</div>`
+            }
+          </div>
+        </div>
+      </div>
+    `;
+    const inp = document.getElementById("palette-input");
+    inp.focus();
+    inp.setSelectionRange(inp.value.length, inp.value.length);
+    inp.oninput = (e) => renderPalette(e.target.value);
+    document.getElementById("palette-backdrop").onclick = (e) => {
+      if (e.target.id === "palette-backdrop") paletteRoot.innerHTML = "";
+    };
+    document.querySelectorAll("[data-pidx]").forEach((el) => {
+      el.onclick = () => {
+        const idx = Number(el.getAttribute("data-pidx"));
+        paletteRoot.innerHTML = "";
+        filtered[idx].action();
+      };
+    });
+  }
+  renderPalette("");
+}
+
+function openThemeModal() {
+  const presets = [
+    { id: "cyan", name: "Rainy Cyan", color: "#38bdf8" },
+    { id: "violet", name: "Nebula Violet", color: "#c084fc" },
+    { id: "emerald", name: "Aurora Mint", color: "#34d399" },
+    { id: "rose", name: "Crimson Pulse", color: "#fb7185" },
+    { id: "amber", name: "Solar Amber", color: "#fbbf24" },
+  ];
+  showModal(
+    "Rainy Clouds — Nebula Customizer",
+    `
+      <div class="form-group">
+        <label class="form-label">Accent Color Preset</label>
+        <div class="swatch-grid">
+          ${presets
+            .map(
+              (pr) => `
+            <button type="button" class="swatch-btn ${state.prefs.theme === pr.id ? "active" : ""}" data-set-theme="${pr.id}">
+              <span class="swatch-dot" style="background:${pr.color};box-shadow:0 0 10px ${pr.color}"></span>
+              ${pr.name}
+            </button>
+          `
+            )
+            .join("")}
+        </div>
+      </div>
+      <div class="grid-2 mt-2">
+        <div class="form-group">
+          <label class="form-label">Animation Speed</label>
+          <select class="select" id="pref-motion">
+            <option value="normal" ${state.prefs.motion === "normal" ? "selected" : ""}>Smooth (Default)</option>
+            <option value="hyper" ${state.prefs.motion === "hyper" ? "selected" : ""}>Hyper Snappy</option>
+            <option value="reduced" ${state.prefs.motion === "reduced" ? "selected" : ""}>Reduced Motion</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Glass Blur (<span id="blur-val">${state.prefs.blur}</span>px)</label>
+          <input type="range" min="0" max="30" value="${state.prefs.blur}" id="pref-blur" style="width:100%;margin-top:8px" />
+        </div>
+      </div>
+      <div class="flex-between mt-2">
+        <label class="flex-row" style="cursor:pointer">
+          <input type="checkbox" id="pref-particles" ${state.prefs.particles ? "checked" : ""} />
+          <span>Animated Rain & Starfield Canvas</span>
+        </label>
+        <label class="flex-row" style="cursor:pointer">
+          <input type="checkbox" id="pref-compact" ${state.prefs.compact ? "checked" : ""} />
+          <span>Compact Icon-Rail Sidebar</span>
+        </label>
+      </div>
+    `
+  );
+  document.querySelectorAll("[data-set-theme]").forEach((b) => {
+    b.onclick = () => {
+      state.prefs.theme = b.getAttribute("data-set-theme");
+      applyPrefs();
+      openThemeModal();
+    };
+  });
+  document.getElementById("pref-motion").onchange = (e) => {
+    state.prefs.motion = e.target.value;
+    applyPrefs();
+  };
+  document.getElementById("pref-blur").oninput = (e) => {
+    state.prefs.blur = Number(e.target.value);
+    document.getElementById("blur-val").textContent = String(state.prefs.blur);
+    applyPrefs();
+  };
+  document.getElementById("pref-particles").onchange = (e) => {
+    state.prefs.particles = e.target.checked;
+    applyPrefs();
+  };
+  document.getElementById("pref-compact").onchange = (e) => {
+    state.prefs.compact = e.target.checked;
+    applyPrefs();
+    renderShell();
+  };
+}
+
+// ======================================================================
+// Boot & Routing
+// ======================================================================
 async function boot() {
+  applyPrefs();
+  initNebulaCanvas();
+  initGlobalRipple();
+
+  window.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      openCommandPalette();
+    } else if (e.key === "Escape") {
+      paletteRoot.innerHTML = "";
+    }
+  });
+
   try {
     const res = await api("/api/auth/me");
     state.user = res.user;
@@ -83,6 +303,7 @@ async function navigate(route, opts = {}) {
     state.serverTab = opts.serverTab || "console";
     state.filePath = "/";
     state.editingFile = null;
+    state.memHistory = [0, 0, 0, 0, 0, 0, 0, 0];
   }
   renderShell();
   await loadRouteData();
@@ -156,10 +377,10 @@ function renderAuth() {
     <div class="auth-wrapper">
       <div class="auth-card">
         <div class="brand">
-          <div class="brand-badge">P</div>
+          <div class="brand-badge">${cloudLogoSvg(24)}</div>
           <div>
-            <div>PteroLite</div>
-            <div style="font-size:12px;font-weight:400;color:var(--text-muted)">Lightweight Server & Node Panel</div>
+            <div class="brand-text-grad">Rainy Clouds</div>
+            <div style="font-size:12px;font-weight:500;color:var(--text-muted)">Nebula Cloud & Node Control Panel</div>
           </div>
         </div>
 
@@ -191,7 +412,7 @@ function renderAuth() {
             <input class="input" type="password" id="auth-pass" required placeholder="••••••••" />
           </div>
           <button class="btn btn-primary" style="width:100%" type="submit">
-            ${isLogin ? "Sign In to Panel" : "Create Client Account"}
+            ${isLogin ? "Launch Console →" : "Create Client Account →"}
           </button>
         </form>
 
@@ -199,7 +420,7 @@ function renderAuth() {
           isLogin
             ? `
           <div class="demo-pills">
-            <span>Quick fill:</span>
+            <span>Demo fill:</span>
             <div class="flex-row">
               <button type="button" class="btn btn-sm" id="fill-admin">Admin</button>
               <button type="button" class="btn btn-sm" id="fill-client">Client</button>
@@ -252,7 +473,7 @@ function renderAuth() {
         });
         state.user = res.user;
       }
-      toast(`Welcome, ${state.user.username}!`);
+      toast(`Welcome to Rainy Clouds, ${state.user.username}!`);
       await navigate(state.user.role === "admin" ? "admin-overview" : "servers");
     } catch (err) {
       toast(err.message, "err");
@@ -261,43 +482,46 @@ function renderAuth() {
 }
 
 // ======================================================================
-// Main App Shell
+// Shell
 // ======================================================================
 function routeTitle() {
   const map = {
     servers: "My Servers",
     "server-detail": state.cache.currentServer ? state.cache.currentServer.name : "Server",
     account: "Account & API Keys",
-    "admin-overview": "Admin Overview",
-    "admin-nodes": "Nodes & Node Linking",
+    "admin-overview": "Cluster Overview",
+    "admin-nodes": "Nodes & Linking",
     "admin-servers": "All Servers",
     "admin-users": "Client & Admin Accounts",
     "admin-domains": "Domain Management",
     "admin-eggs": "Eggs & Templates",
     "admin-activity": "Global Audit Log",
   };
-  return map[state.route] || "PteroLite";
+  return map[state.route] || "Rainy Clouds";
 }
 
 function renderShell() {
   const u = state.user;
   const isAdmin = u && u.role === "admin";
   const navBtn = (id, label, icon) =>
-    `<button class="nav-item ${state.route === id || (id === "servers" && state.route === "server-detail") ? "active" : ""}" data-nav="${id}">${icon} <span>${label}</span></button>`;
+    `<button class="nav-item ${state.route === id || (id === "servers" && state.route === "server-detail") ? "active" : ""}" data-nav="${id}" title="${label}">
+      <span class="nav-icon">${icon}</span>
+      <span class="hide-compact">${label}</span>
+    </button>`;
 
   appEl.innerHTML = `
     <div class="shell">
-      <aside class="sidebar ${state.sidebarOpen ? "open" : ""}">
-        <div class="brand" style="padding: 4px 8px;">
-          <div class="brand-badge">P</div>
-          <div>
-            <div>PteroLite</div>
-            <div style="font-size:11px;font-weight:500;color:var(--text-dim)">Control Panel</div>
+      <aside class="sidebar ${state.sidebarOpen ? "open" : ""} ${state.prefs.compact ? "compact" : ""}">
+        <div class="brand" style="padding: 2px 4px;">
+          <div class="brand-badge">${cloudLogoSvg(24)}</div>
+          <div class="hide-compact">
+            <div class="brand-text-grad">Rainy Clouds</div>
+            <div style="font-size:11px;font-weight:500;color:var(--text-dim)">Nebula Control</div>
           </div>
         </div>
 
         <div class="sidebar-section">
-          <div class="sidebar-label">Client Portal</div>
+          <div class="sidebar-label hide-compact">Client Area</div>
           ${navBtn("servers", "My Servers", "🖥️")}
           ${navBtn("account", "Account & API", "🔑")}
         </div>
@@ -306,11 +530,11 @@ function renderShell() {
           isAdmin
             ? `
           <div class="sidebar-section">
-            <div class="sidebar-label">Administration</div>
+            <div class="sidebar-label hide-compact">Administration</div>
             ${navBtn("admin-overview", "Overview", "📊")}
             ${navBtn("admin-nodes", "Nodes & Linking", "🔗")}
             ${navBtn("admin-servers", "Servers", "⚙️")}
-            ${navBtn("admin-users", "Users (Accounts)", "👥")}
+            ${navBtn("admin-users", "Users", "👥")}
             ${navBtn("admin-domains", "Domains", "🌐")}
             ${navBtn("admin-eggs", "Eggs / Templates", "🥚")}
             ${navBtn("admin-activity", "Audit Log", "📜")}
@@ -319,14 +543,25 @@ function renderShell() {
         }
 
         <div class="sidebar-footer">
-          <div class="user-chip">
-            <div style="min-width:0">
+          <button class="nav-item" id="theme-open-btn" title="Nebula Theme">
+            <span class="nav-icon">🎨</span>
+            <span class="hide-compact">Nebula Theme</span>
+          </button>
+          <button class="nav-item" id="toggle-rail-btn" title="Toggle Compact Sidebar">
+            <span class="nav-icon">${state.prefs.compact ? "➡️" : "⬅️"}</span>
+            <span class="hide-compact">Collapse Rail</span>
+          </button>
+          <div class="user-chip mt-1">
+            <div class="hide-compact" style="min-width:0">
               <div class="user-chip-name">${esc(u.username)}</div>
               <div style="font-size:11px;color:var(--text-dim);overflow:hidden;text-overflow:ellipsis">${esc(u.email)}</div>
             </div>
             <span class="role-badge role-${esc(u.role)}">${esc(u.role)}</span>
           </div>
-          <button class="btn btn-sm" id="logout-btn" style="width:100%;margin-top:8px">Sign Out</button>
+          <button class="btn btn-sm" id="logout-btn" style="width:100%;margin-top:8px">
+            <span class="hide-compact">Sign Out</span>
+            <span style="display:${state.prefs.compact ? "inline" : "none"}">⎋</span>
+          </button>
         </div>
       </aside>
 
@@ -337,6 +572,11 @@ function renderShell() {
             <span>${esc(routeTitle())}</span>
           </div>
           <div class="flex-row">
+            <button class="cmd-k-trigger" id="cmd-k-btn">
+              <span>🔍</span>
+              <span class="hide-sm">Quick Jump...</span>
+              <span class="kbd">Ctrl+K</span>
+            </button>
             ${
               state.route === "server-detail"
                 ? `<button class="btn btn-sm" id="back-to-servers">← All Servers</button>`
@@ -356,6 +596,13 @@ function renderShell() {
   document.querySelectorAll("[data-nav]").forEach((btn) => {
     btn.onclick = () => navigate(btn.getAttribute("data-nav"));
   });
+  document.getElementById("theme-open-btn").onclick = openThemeModal;
+  document.getElementById("toggle-rail-btn").onclick = () => {
+    state.prefs.compact = !state.prefs.compact;
+    applyPrefs();
+    renderShell();
+  };
+  document.getElementById("cmd-k-btn").onclick = openCommandPalette;
   const menuBtn = document.getElementById("mobile-menu-btn");
   if (menuBtn) {
     menuBtn.onclick = () => {
@@ -403,43 +650,79 @@ function renderPageBody() {
 }
 
 // ======================================================================
-// Client: Servers List & Detail
+// Client: Servers List (Search, Filter, Bulk Power)
 // ======================================================================
 function renderServersList() {
-  const srvs = state.cache.servers;
-  if (!srvs.length) {
+  const all = state.cache.servers || [];
+  if (!all.length) {
     return `
       <div class="empty-state">
-        <h3>No servers assigned to your account yet</h3>
+        <h3>No servers assigned yet</h3>
         <p>${
           state.user.role === "admin"
-            ? "Create a server in Administration → Servers."
-            : "Ask an administrator to provision a server for your account."
+            ? "Provision your first server under Administration → Servers."
+            : "Ask an administrator to assign a server to your account."
         }</p>
         ${
           state.user.role === "admin"
-            ? `<button class="btn btn-primary mt-2" id="go-create-srv">Go to Admin Servers</button>`
+            ? `<button class="btn btn-primary mt-2" id="go-create-srv">Go to Admin Servers →</button>`
             : ""
         }
       </div>
     `;
   }
 
+  const q = state.serverSearch.trim().toLowerCase();
+  const filtered = all.filter((s) => {
+    const matchFilter =
+      state.serverFilter === "all" ||
+      (state.serverFilter === "suspended" && s.suspended) ||
+      (state.serverFilter === s.status && !s.suspended);
+    const matchQuery =
+      !q ||
+      s.name.toLowerCase().includes(q) ||
+      (s.node_name || "").toLowerCase().includes(q) ||
+      (s.egg_name || "").toLowerCase().includes(q);
+    return matchFilter && matchQuery;
+  });
+
+  const pill = (id, label) =>
+    `<button class="filter-pill ${state.serverFilter === id ? "active" : ""}" data-srv-filter="${id}">${label}</button>`;
+
   return `
+    <div class="card" style="margin-bottom:18px;padding:14px 16px">
+      <div class="flex-between">
+        <div class="flex-row" style="flex:1;min-width:240px">
+          <input class="input" id="srv-search" value="${esc(state.serverSearch)}" placeholder="Search servers by name, node, or egg..." style="max-width:300px" />
+          <div class="flex-row">
+            ${pill("all", `All (${all.length})`)}
+            ${pill("running", `Running (${all.filter((s) => s.status === "running").length})`)}
+            ${pill("offline", `Offline (${all.filter((s) => s.status === "offline").length})`)}
+          </div>
+        </div>
+        <div class="flex-row">
+          <button class="btn btn-success btn-sm" id="bulk-start-btn">▶ Start All</button>
+          <button class="btn btn-danger btn-sm" id="bulk-stop-btn">■ Stop All</button>
+        </div>
+      </div>
+    </div>
+
     <div class="grid-2">
-      ${srvs
-        .map((s) => {
+      ${filtered
+        .map((s, idx) => {
           const addr = s.primary_allocation
             ? `${s.node_fqdn}:${s.primary_allocation.port}`
             : s.node_fqdn;
+          const memUsed = Number(s.stats?.memory_mb || 0);
+          const memPct = s.memory_mb ? Math.min(100, Math.round((memUsed / s.memory_mb) * 100)) : 0;
           const domainBadge = s.domains?.length
             ? `<span class="status-pill status-verified">${esc(s.domains[0].domain_name)}</span>`
             : "";
           return `
-            <div class="card server-card" data-open-server="${s.id}">
+            <div class="card server-card" data-open-server="${s.id}" style="--stagger:${idx}">
               <div class="flex-between">
                 <div>
-                  <div style="font-size:16px;font-weight:700">${esc(s.name)}</div>
+                  <div style="font-size:16.5px;font-weight:800">${esc(s.name)}</div>
                   <div class="muted" style="font-size:12px">${esc(s.egg_name)} • Node: ${esc(s.node_name)}</div>
                 </div>
                 <div class="flex-row">
@@ -447,12 +730,15 @@ function renderServersList() {
                 </div>
               </div>
               <div class="flex-row mt-2" style="font-size:12.5px">
-                <span class="mono" style="background:var(--bg-root);padding:4px 8px;border-radius:6px;border:1px solid var(--border)">${esc(addr)}</span>
+                <span class="mono" style="background:var(--bg-input);padding:4px 9px;border-radius:7px;border:1px solid var(--border)">${esc(addr)}</span>
                 ${domainBadge}
               </div>
-              <div class="flex-between mt-2 muted" style="font-size:12px">
-                <span>RAM: ${fmtMb(s.memory_mb)} • Disk: ${fmtMb(s.disk_mb)} • CPU: ${s.cpu_limit}%</span>
-                <span style="color:var(--accent)">Manage →</span>
+              <div class="mt-2">
+                <div class="flex-between muted" style="font-size:11.5px">
+                  <span>RAM: ${memUsed} / ${fmtMb(s.memory_mb)} (${memPct}%)</span>
+                  <span>Disk: ${fmtMb(s.disk_mb)} • CPU: ${s.cpu_limit}%</span>
+                </div>
+                <div class="progress-bar"><div class="progress-fill" style="width:${s.status === "running" ? Math.max(4, memPct) : 0}%"></div></div>
               </div>
             </div>
           `;
@@ -462,6 +748,9 @@ function renderServersList() {
   `;
 }
 
+// ======================================================================
+// Client: Server Detail (Console, Files, Schedules, Backups, Domains, Startup, Subusers, Activity)
+// ======================================================================
 function renderServerDetail() {
   const s = state.cache.currentServer;
   if (!s) return `<div class="card">Loading server...</div>`;
@@ -469,33 +758,44 @@ function renderServerDetail() {
   const tabBtn = (id, label) =>
     `<button class="subnav-btn ${state.serverTab === id ? "active" : ""}" data-srv-tab="${id}">${label}</button>`;
 
+  const memUsed = Number(s.stats?.memory_mb || 0);
+  const memPct = s.memory_mb ? Math.min(100, Math.round((memUsed / s.memory_mb) * 100)) : 0;
+
   let tabBody = "";
   if (state.serverTab === "console") {
     tabBody = `
       <div class="grid-4" style="margin-bottom:16px">
-        <div class="card">
-          <div class="kpi-label">Power Status</div>
+        <div class="card" style="--stagger:0">
+          <div class="kpi-label">Power Beacon</div>
           <div class="mt-1" id="srv-live-status">${statusPill(s.status)}</div>
           <div class="kpi-sub">Node: ${esc(s.node_name)} (${esc(s.node_status)})</div>
         </div>
-        <div class="card">
-          <div class="kpi-label">Connection Address</div>
-          <div class="mono mt-1" style="font-weight:700;font-size:14px">${esc(addr)}</div>
-          <div class="kpi-sub"><a href="#" id="copy-addr">Copy Address</a></div>
+        <div class="card" style="--stagger:1">
+          <div class="gauge-wrap">
+            <div id="srv-mem-gauge">${svgGauge(memPct, 54)}</div>
+            <div>
+              <div class="kpi-label">Memory Usage</div>
+              <div style="font-weight:800;font-size:16px" id="srv-live-mem">${memUsed} MB</div>
+              <div class="kpi-sub">of ${fmtMb(s.memory_mb)}</div>
+            </div>
+          </div>
         </div>
-        <div class="card">
-          <div class="kpi-label">Limits</div>
-          <div style="font-weight:700;font-size:15px" class="mt-1">${fmtMb(s.memory_mb)} / ${s.cpu_limit}% CPU</div>
-          <div class="kpi-sub">Disk: ${fmtMb(s.disk_mb)}</div>
+        <div class="card" style="--stagger:2">
+          <div class="kpi-label">Live RAM Trend</div>
+          <div id="srv-sparkline">${svgSparkline(state.memHistory)}</div>
+          <div class="kpi-sub">CPU Cap: ${s.cpu_limit}% • Disk: ${fmtMb(s.disk_mb)}</div>
         </div>
-        <div class="card">
-          <div class="kpi-label">Uptime</div>
-          <div style="font-weight:700;font-size:15px" class="mt-1" id="srv-live-uptime">${fmtDuration(s.stats?.uptime_seconds || 0)}</div>
-          <div class="kpi-sub">Egg: ${esc(s.egg_name)}</div>
+        <div class="card" style="--stagger:3">
+          <div class="kpi-label">Endpoint & Uptime</div>
+          <div class="mono mt-1" style="font-weight:700;font-size:13.5px">${esc(addr)}</div>
+          <div class="kpi-sub flex-between">
+            <span id="srv-live-uptime">${fmtDuration(s.stats?.uptime_seconds || 0)}</span>
+            <a href="#" id="copy-addr">Copy</a>
+          </div>
         </div>
       </div>
 
-      <div class="card" style="padding:14px">
+      <div class="card" style="padding:16px;--stagger:4">
         <div class="flex-between" style="margin-bottom:12px">
           <div class="flex-row">
             <button class="btn btn-success btn-sm" data-power="start">▶ Start</button>
@@ -503,28 +803,37 @@ function renderServerDetail() {
             <button class="btn btn-danger btn-sm" data-power="stop">■ Stop</button>
             <button class="btn btn-danger btn-sm" data-power="kill">✕ Kill</button>
           </div>
-          <button class="btn btn-sm" id="seed-demo-btn" title="Write a starter script in the server volume">✨ Create Starter App</button>
+          <div class="flex-row">
+            <button class="btn btn-sm quick-cmd-btn" data-cmd="help">help</button>
+            <button class="btn btn-sm quick-cmd-btn" data-cmd="status">status</button>
+            <button class="btn btn-sm" id="seed-demo-btn">✨ Starter App</button>
+          </div>
         </div>
 
         <div class="terminal-box">
           <div class="terminal-output" id="terminal-output"></div>
           <form class="terminal-input-row" id="console-cmd-form">
-            <span class="terminal-prompt">&gt;</span>
-            <input class="terminal-input" id="console-cmd-input" placeholder="Type a command and press Enter..." autocomplete="off" />
+            <span class="terminal-prompt">❯</span>
+            <input class="terminal-input" id="console-cmd-input" placeholder="Send command to stdin..." autocomplete="off" />
           </form>
         </div>
       </div>
     `;
   } else if (state.serverTab === "files") {
     tabBody = `<div class="card" id="files-pane"><div class="muted">Loading files from node...</div></div>`;
+  } else if (state.serverTab === "schedules") {
+    tabBody = `<div class="card" id="schedules-pane"><div class="muted">Loading schedules...</div></div>`;
+  } else if (state.serverTab === "backups") {
+    tabBody = `<div class="card" id="backups-pane"><div class="muted">Loading backups...</div></div>`;
   } else if (state.serverTab === "domains") {
-    tabBody = `<div id="domains-pane"><div class="card muted">Loading domain links...</div></div>`;
+    tabBody = `<div id="domains-pane"><div class="card muted">Loading network & domains...</div></div>`;
   } else if (state.serverTab === "startup") {
     const schema = s.env_schema || [];
     tabBody = `
       <div class="card">
         <div class="card-header">
           <h3 class="card-title">Startup Configuration</h3>
+          <button class="btn btn-danger btn-sm" id="wipe-srv-btn">🗑 Wipe Volume</button>
         </div>
         <form id="startup-form">
           <div class="form-group">
@@ -560,14 +869,16 @@ function renderServerDetail() {
       s.node_status !== "online"
         ? `<div class="card" style="border-color:rgba(245,158,11,0.5);background:rgba(245,158,11,0.08);margin-bottom:14px">
             <strong>Node '${esc(s.node_name)}' is ${esc(s.node_status)}.</strong>
-            <span class="muted">Start or link <code>node_agent.py</code> to run commands and manage files on this server.</span>
+            <span class="muted">Ensure <code>node_agent.py</code> is running to execute commands and manage files.</span>
           </div>`
         : ""
     }
     <div class="subnav">
       ${tabBtn("console", "Console")}
-      ${tabBtn("files", "File Manager")}
-      ${tabBtn("domains", "Domain Linking")}
+      ${tabBtn("files", "Files")}
+      ${tabBtn("schedules", "Schedules")}
+      ${tabBtn("backups", "Backups")}
+      ${tabBtn("domains", "Domains & Network")}
       ${tabBtn("startup", "Startup")}
       ${tabBtn("subusers", "Subusers")}
       ${tabBtn("activity", "Activity")}
@@ -584,6 +895,10 @@ async function hydrateServerTab() {
     startConsoleStream(s);
   } else if (state.serverTab === "files") {
     await loadFilesPane();
+  } else if (state.serverTab === "schedules") {
+    await loadSchedulesPane();
+  } else if (state.serverTab === "backups") {
+    await loadBackupsPane();
   } else if (state.serverTab === "domains") {
     await loadDomainsPane();
   } else if (state.serverTab === "subusers") {
@@ -602,8 +917,8 @@ async function hydrateServerTab() {
                 res.activity.length
                   ? res.activity
                       .map(
-                        (a) =>
-                          `<tr><td class="mono">${esc(a.event)}</td><td>${esc(a.username || "system")}</td><td class="muted">${fmtTime(a.created_at)}</td></tr>`
+                        (a, i) =>
+                          `<tr style="--stagger:${i}"><td class="mono">${esc(a.event)}</td><td>${esc(a.username || "system")}</td><td class="muted">${fmtTime(a.created_at)}</td></tr>`
                       )
                       .join("")
                   : `<tr><td colspan="3" class="muted">No activity recorded yet.</td></tr>`
@@ -644,13 +959,11 @@ function startConsoleStream(s) {
       appendTerminalLine({
         ts: Math.floor(Date.now() / 1000),
         stream: "daemon",
-        text: "[Panel] Connected to live console stream. Press Start to boot server.",
+        text: "[Rainy Clouds] Connected to live Nebula console stream.",
       });
     }
   });
-  es.addEventListener("log", (e) => {
-    appendTerminalLine(JSON.parse(e.data));
-  });
+  es.addEventListener("log", (e) => appendTerminalLine(JSON.parse(e.data)));
   es.addEventListener("status", (e) => {
     const data = JSON.parse(e.data);
     const el = document.getElementById("srv-live-status");
@@ -660,11 +973,25 @@ function startConsoleStream(s) {
     const data = JSON.parse(e.data);
     const stEl = document.getElementById("srv-live-status");
     const upEl = document.getElementById("srv-live-uptime");
+    const memEl = document.getElementById("srv-live-mem");
+    const gaugeEl = document.getElementById("srv-mem-gauge");
+    const sparkEl = document.getElementById("srv-sparkline");
     if (stEl && data.status) stEl.innerHTML = statusPill(data.status);
     if (upEl && data.stats) upEl.textContent = fmtDuration(data.stats.uptime_seconds || 0);
+    if (data.stats && data.stats.memory_mb !== undefined) {
+      const m = Number(data.stats.memory_mb || 0);
+      const pct = s.memory_mb ? Math.min(100, Math.round((m / s.memory_mb) * 100)) : 0;
+      if (memEl) memEl.textContent = `${m} MB`;
+      if (gaugeEl) gaugeEl.innerHTML = svgGauge(pct, 54);
+      state.memHistory = [...state.memHistory.slice(1), m];
+      if (sparkEl) sparkEl.innerHTML = svgSparkline(state.memHistory);
+    }
   });
 }
 
+// ======================================================================
+// File Manager (Drag & Drop Upload, Download, Editor with Ctrl+S)
+// ======================================================================
 async function loadFilesPane() {
   const s = state.cache.currentServer;
   const pane = document.getElementById("files-pane");
@@ -680,16 +1007,12 @@ async function loadFilesPane() {
           <div class="mono" style="font-weight:700">Editing: ${esc(state.editingFile)}</div>
           <div class="flex-row">
             <button class="btn btn-sm" id="file-back-btn">← Back</button>
-            <button class="btn btn-primary btn-sm" id="file-save-btn">Save File</button>
+            <button class="btn btn-primary btn-sm" id="file-save-btn">Save File (Ctrl+S)</button>
           </div>
         </div>
-        <textarea class="textarea" id="file-editor-area" rows="18">${esc(res.content)}</textarea>
+        <textarea class="textarea" id="file-editor-area" rows="19">${esc(res.content)}</textarea>
       `;
-      document.getElementById("file-back-btn").onclick = () => {
-        state.editingFile = null;
-        loadFilesPane();
-      };
-      document.getElementById("file-save-btn").onclick = async () => {
+      const saveNow = async () => {
         try {
           await api(`/api/servers/${s.id}/files/content`, {
             method: "PUT",
@@ -701,6 +1024,17 @@ async function loadFilesPane() {
           toast("File saved");
         } catch (err) {
           toast(err.message, "err");
+        }
+      };
+      document.getElementById("file-back-btn").onclick = () => {
+        state.editingFile = null;
+        loadFilesPane();
+      };
+      document.getElementById("file-save-btn").onclick = saveNow;
+      document.getElementById("file-editor-area").onkeydown = (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+          e.preventDefault();
+          saveNow();
         }
       };
     } catch (err) {
@@ -728,10 +1062,17 @@ async function loadFilesPane() {
           ${parentPath !== null ? `<button class="btn btn-sm" id="file-up-btn">↑ Up</button>` : ""}
         </div>
         <div class="flex-row">
+          <input type="file" id="file-upload-inp" multiple style="display:none" />
+          <button class="btn btn-sm" id="file-upload-btn">⬆ Upload</button>
           <button class="btn btn-sm" id="new-folder-btn">+ Folder</button>
           <button class="btn btn-primary btn-sm" id="new-file-btn">+ New File</button>
         </div>
       </div>
+
+      <div class="dropzone" id="file-dropzone">
+        Drop text/config/code files here to upload directly into <span class="mono">${esc(state.filePath)}</span>
+      </div>
+
       <div class="table-wrap">
         <table>
           <thead><tr><th>Name</th><th>Size</th><th>Modified</th><th>Actions</th></tr></thead>
@@ -739,10 +1080,10 @@ async function loadFilesPane() {
             ${
               entries.length
                 ? entries
-                    .map((entry) => {
+                    .map((entry, i) => {
                       const nextPath = (state.filePath === "/" ? "" : state.filePath) + "/" + entry.name;
                       return `
-                        <tr>
+                        <tr style="--stagger:${i}">
                           <td>
                             <a href="#" class="file-open-link" data-path="${esc(nextPath)}" data-dir="${entry.is_dir ? "1" : "0"}">
                               ${entry.is_dir ? "📁" : "📄"} <span class="mono">${esc(entry.name)}</span>
@@ -750,19 +1091,50 @@ async function loadFilesPane() {
                           </td>
                           <td class="muted">${entry.is_dir ? "—" : fmtBytes(entry.size)}</td>
                           <td class="muted">${fmtTime(entry.modified_at)}</td>
-                          <td>
+                          <td class="flex-row">
+                            ${!entry.is_dir ? `<button class="btn btn-sm file-dl-btn" data-path="${esc(nextPath)}" data-name="${esc(entry.name)}">⬇</button>` : ""}
                             <button class="btn btn-danger btn-sm file-del-btn" data-path="${esc(nextPath)}">Delete</button>
                           </td>
                         </tr>
                       `;
                     })
                     .join("")
-                : `<tr><td colspan="4" class="muted">Directory is empty. Create a file or click "Create Starter App" in Console.</td></tr>`
+                : `<tr><td colspan="4" class="muted">Directory is empty. Drop a file above or click "Starter App" in Console.</td></tr>`
             }
           </tbody>
         </table>
       </div>
     `;
+
+    const uploadFiles = async (fileList) => {
+      for (const file of fileList) {
+        const text = await file.text();
+        const dest = (state.filePath === "/" ? "" : state.filePath) + "/" + file.name;
+        await api(`/api/servers/${s.id}/files/content`, {
+          method: "PUT",
+          body: { path: dest, content: text },
+        });
+      }
+      toast(`Uploaded ${fileList.length} file(s)`);
+      loadFilesPane();
+    };
+
+    document.getElementById("file-upload-btn").onclick = () =>
+      document.getElementById("file-upload-inp").click();
+    document.getElementById("file-upload-inp").onchange = (e) => {
+      if (e.target.files?.length) uploadFiles(e.target.files);
+    };
+    const dz = document.getElementById("file-dropzone");
+    dz.ondragover = (e) => {
+      e.preventDefault();
+      dz.classList.add("dragover");
+    };
+    dz.ondragleave = () => dz.classList.remove("dragover");
+    dz.ondrop = (e) => {
+      e.preventDefault();
+      dz.classList.remove("dragover");
+      if (e.dataTransfer.files?.length) uploadFiles(e.dataTransfer.files);
+    };
 
     const upBtn = document.getElementById("file-up-btn");
     if (upBtn) {
@@ -775,63 +1147,270 @@ async function loadFilesPane() {
       el.onclick = (e) => {
         e.preventDefault();
         const p = el.getAttribute("data-path");
-        if (el.getAttribute("data-dir") === "1") {
-          state.filePath = p;
-        } else {
-          state.editingFile = p;
-        }
+        if (el.getAttribute("data-dir") === "1") state.filePath = p;
+        else state.editingFile = p;
         loadFilesPane();
+      };
+    });
+    document.querySelectorAll(".file-dl-btn").forEach((btn) => {
+      btn.onclick = async () => {
+        const res = await api(
+          `/api/servers/${s.id}/files/content?path=${encodeURIComponent(btn.getAttribute("data-path"))}`
+        );
+        const blob = new Blob([res.content], { type: "text/plain;charset=utf-8" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = btn.getAttribute("data-name");
+        a.click();
       };
     });
     document.querySelectorAll(".file-del-btn").forEach((btn) => {
       btn.onclick = async () => {
         const p = btn.getAttribute("data-path");
         if (!confirm(`Delete ${p}?`)) return;
-        try {
-          await api(`/api/servers/${s.id}/files/action`, {
-            method: "POST",
-            body: { action: "delete", path: p },
-          });
-          toast("Deleted");
-          loadFilesPane();
-        } catch (err) {
-          toast(err.message, "err");
-        }
+        await api(`/api/servers/${s.id}/files/action`, {
+          method: "POST",
+          body: { action: "delete", path: p },
+        });
+        toast("Deleted");
+        loadFilesPane();
       };
     });
     document.getElementById("new-folder-btn").onclick = async () => {
       const name = prompt("New folder name:");
       if (!name) return;
       const p = (state.filePath === "/" ? "" : state.filePath) + "/" + name.trim();
-      try {
-        await api(`/api/servers/${s.id}/files/action`, {
-          method: "POST",
-          body: { action: "mkdir", path: p },
-        });
-        loadFilesPane();
-      } catch (err) {
-        toast(err.message, "err");
-      }
+      await api(`/api/servers/${s.id}/files/action`, {
+        method: "POST",
+        body: { action: "mkdir", path: p },
+      });
+      loadFilesPane();
     };
-    document.getElementById("new-file-btn").onclick = () => {
+    document.getElementById("new-file-btn").onclick = async () => {
       const name = prompt("New file name (e.g. main.py):");
       if (!name) return;
       const p = (state.filePath === "/" ? "" : state.filePath) + "/" + name.trim();
-      api(`/api/servers/${s.id}/files/content`, {
-        method: "PUT",
-        body: { path: p, content: "" },
-      })
-        .then(() => {
-          state.editingFile = p;
-          loadFilesPane();
-        })
-        .catch((err) => toast(err.message, "err"));
+      await api(`/api/servers/${s.id}/files/content`, { method: "PUT", body: { path: p, content: "" } });
+      state.editingFile = p;
+      loadFilesPane();
     };
   } catch (err) {
     pane.innerHTML = `<div class="muted">${esc(err.message)}</div>`;
   }
 }
 
+// ======================================================================
+// Schedules & Backups Panes
+// ======================================================================
+async function loadSchedulesPane() {
+  const s = state.cache.currentServer;
+  const pane = document.getElementById("schedules-pane");
+  if (!pane) return;
+  try {
+    const res = await api(`/api/servers/${s.id}/schedules`);
+    const items = res.schedules || [];
+    pane.innerHTML = `
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Automated Schedules</h3>
+          <div class="muted" style="font-size:12px">Run recurring power actions or console commands automatically.</div>
+        </div>
+        <button class="btn btn-primary btn-sm" id="new-sched-btn">+ Create Schedule</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Name</th><th>Action</th><th>Interval</th><th>Last Run</th><th>State</th><th>Actions</th></tr></thead>
+          <tbody>
+            ${
+              items.length
+                ? items
+                    .map(
+                      (sc, i) => `
+                  <tr style="--stagger:${i}">
+                    <td><strong>${esc(sc.name)}</strong></td>
+                    <td class="mono">${esc(sc.action)}${sc.payload ? `: ${esc(sc.payload)}` : ""}</td>
+                    <td>Every ${sc.interval_minutes} min</td>
+                    <td class="muted">${fmtTime(sc.last_run_at)}</td>
+                    <td>${sc.enabled ? `<span class="status-pill status-online">Enabled</span>` : `<span class="status-pill status-offline">Paused</span>`}</td>
+                    <td class="flex-row">
+                      <button class="btn btn-success btn-sm sc-run-btn" data-id="${sc.id}">Run Now</button>
+                      <button class="btn btn-sm sc-tog-btn" data-id="${sc.id}" data-en="${sc.enabled ? "1" : "0"}">${sc.enabled ? "Pause" : "Enable"}</button>
+                      <button class="btn btn-danger btn-sm sc-del-btn" data-id="${sc.id}">Delete</button>
+                    </td>
+                  </tr>
+                `
+                    )
+                    .join("")
+                : `<tr><td colspan="6" class="muted">No schedules created yet.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    `;
+    document.getElementById("new-sched-btn").onclick = () => {
+      showModal(
+        "Create Automated Schedule",
+        `
+          <form id="sched-form">
+            <div class="form-group">
+              <label class="form-label">Schedule Name</label>
+              <input class="input" id="sc-name" required placeholder="Auto-Restart Every 6 Hours" />
+            </div>
+            <div class="grid-2">
+              <div class="form-group">
+                <label class="form-label">Action</label>
+                <select class="select" id="sc-action">
+                  <option value="restart">Restart Server</option>
+                  <option value="start">Start Server</option>
+                  <option value="stop">Stop Server</option>
+                  <option value="command">Send Console Command</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">Interval (Minutes)</label>
+                <input class="input" type="number" id="sc-int" value="360" min="1" required />
+              </div>
+            </div>
+            <div class="form-group">
+              <label class="form-label">Console Command (if action = command)</label>
+              <input class="input mono" id="sc-payload" placeholder="say Scheduled check complete" />
+            </div>
+            <button class="btn btn-primary" type="submit">Create Schedule</button>
+          </form>
+        `
+      );
+      document.getElementById("sched-form").onsubmit = async (e) => {
+        e.preventDefault();
+        try {
+          await api(`/api/servers/${s.id}/schedules`, {
+            method: "POST",
+            body: {
+              name: document.getElementById("sc-name").value,
+              action: document.getElementById("sc-action").value,
+              interval_minutes: Number(document.getElementById("sc-int").value),
+              payload: document.getElementById("sc-payload").value,
+            },
+          });
+          toast("Schedule created");
+          closeModal();
+          loadSchedulesPane();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      };
+    };
+    document.querySelectorAll(".sc-run-btn").forEach((b) => {
+      b.onclick = async () => {
+        try {
+          await api(`/api/servers/${s.id}/schedules/${b.getAttribute("data-id")}/run`, { method: "POST" });
+          toast("Schedule executed!");
+          loadSchedulesPane();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      };
+    });
+    document.querySelectorAll(".sc-tog-btn").forEach((b) => {
+      b.onclick = async () => {
+        const en = b.getAttribute("data-en") === "1";
+        await api(`/api/servers/${s.id}/schedules/${b.getAttribute("data-id")}`, {
+          method: "PUT",
+          body: { enabled: !en },
+        });
+        loadSchedulesPane();
+      };
+    });
+    document.querySelectorAll(".sc-del-btn").forEach((b) => {
+      b.onclick = async () => {
+        await api(`/api/servers/${s.id}/schedules/${b.getAttribute("data-id")}`, { method: "DELETE" });
+        loadSchedulesPane();
+      };
+    });
+  } catch (err) {
+    pane.innerHTML = `<div class="muted">${esc(err.message)}</div>`;
+  }
+}
+
+async function loadBackupsPane() {
+  const s = state.cache.currentServer;
+  const pane = document.getElementById("backups-pane");
+  if (!pane) return;
+  try {
+    const res = await api(`/api/servers/${s.id}/backups`);
+    const items = res.backups || [];
+    pane.innerHTML = `
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Volume Backups (.zip Snapshots)</h3>
+          <div class="muted" style="font-size:12px">Compressed snapshots stored safely on the linked node.</div>
+        </div>
+        <button class="btn btn-primary btn-sm" id="create-bkp-btn">+ Create Backup</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Name</th><th>Size</th><th>Status</th><th>Created</th><th>Actions</th></tr></thead>
+          <tbody>
+            ${
+              items.length
+                ? items
+                    .map(
+                      (b, i) => `
+                  <tr style="--stagger:${i}">
+                    <td><strong>${esc(b.name)}</strong><div class="mono muted" style="font-size:11px">${esc(b.uuid.slice(0, 12))}</div></td>
+                    <td class="mono">${fmtBytes(b.size_bytes)}</td>
+                    <td>${statusPill(b.status)}</td>
+                    <td class="muted">${fmtTime(b.created_at)}</td>
+                    <td class="flex-row">
+                      <button class="btn btn-warning btn-sm bkp-rest-btn" data-id="${b.id}">↺ Restore</button>
+                      <button class="btn btn-danger btn-sm bkp-del-btn" data-id="${b.id}">Delete</button>
+                    </td>
+                  </tr>
+                `
+                    )
+                    .join("")
+                : `<tr><td colspan="5" class="muted">No backups created yet.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    `;
+    document.getElementById("create-bkp-btn").onclick = async () => {
+      const name = prompt("Backup label:", `Snapshot ${new Date().toLocaleTimeString()}`);
+      if (!name) return;
+      try {
+        await api(`/api/servers/${s.id}/backups`, { method: "POST", body: { name } });
+        toast("Backup snapshot created!");
+        loadBackupsPane();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    };
+    document.querySelectorAll(".bkp-rest-btn").forEach((b) => {
+      b.onclick = async () => {
+        if (!confirm("Restoring will stop the server and overwrite its current files. Continue?")) return;
+        try {
+          await api(`/api/servers/${s.id}/backups/${b.getAttribute("data-id")}/restore`, { method: "POST" });
+          toast("Backup restored!");
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      };
+    });
+    document.querySelectorAll(".bkp-del-btn").forEach((b) => {
+      b.onclick = async () => {
+        await api(`/api/servers/${s.id}/backups/${b.getAttribute("data-id")}`, { method: "DELETE" });
+        toast("Backup deleted");
+        loadBackupsPane();
+      };
+    });
+  } catch (err) {
+    pane.innerHTML = `<div class="muted">${esc(err.message)}</div>`;
+  }
+}
+
+// ======================================================================
+// Domains & Network Pane
+// ======================================================================
 async function loadDomainsPane() {
   const s = state.cache.currentServer;
   const pane = document.getElementById("domains-pane");
@@ -844,6 +1423,21 @@ async function loadDomainsPane() {
     const defaultPort = s.primary_allocation?.port || 8080;
 
     pane.innerHTML = `
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-header"><h3 class="card-title">Assigned Port Allocations</h3></div>
+        <div class="flex-row">
+          ${(s.allocations || [])
+            .map(
+              (a, i) => `
+            <div style="background:var(--bg-input);border:1px solid var(--border);padding:8px 12px;border-radius:9px" class="mono">
+              ${esc(s.node_fqdn)}:${a.port} ${i === 0 ? `<span class="role-badge role-client">Primary</span>` : ""}
+            </div>
+          `
+            )
+            .join("")}
+        </div>
+      </div>
+
       <div class="grid-2" style="margin-bottom:16px">
         <div class="card">
           <div class="card-header"><h3 class="card-title">Link Custom Domain</h3></div>
@@ -913,7 +1507,7 @@ async function loadDomainsPane() {
             ? domains
                 .map(
                   (d) => `
-            <div style="border:1px solid var(--border);border-radius:8px;padding:14px;margin-bottom:12px;background:var(--bg-root)">
+            <div style="border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:12px;background:var(--bg-input)">
               <div class="flex-between">
                 <div class="flex-row">
                   <span class="mono" style="font-size:15px;font-weight:700">${esc(d.domain_name)}</span>
@@ -970,7 +1564,7 @@ async function loadDomainsPane() {
               target_port: Number(document.getElementById("sd-port").value),
             },
           });
-          toast("Subdomain claimed and linked!");
+          toast("Subdomain claimed!");
           loadDomainsPane();
         } catch (err) {
           toast(err.message, "err");
@@ -994,13 +1588,9 @@ async function loadDomainsPane() {
 
     document.querySelectorAll(".dom-del-btn").forEach((btn) => {
       btn.onclick = async () => {
-        try {
-          await api(`/api/servers/${s.id}/domains/${btn.getAttribute("data-id")}`, { method: "DELETE" });
-          toast("Domain unlinked");
-          loadDomainsPane();
-        } catch (err) {
-          toast(err.message, "err");
-        }
+        await api(`/api/servers/${s.id}/domains/${btn.getAttribute("data-id")}`, { method: "DELETE" });
+        toast("Domain unlinked");
+        loadDomainsPane();
       };
     });
 
@@ -1044,9 +1634,7 @@ async function loadSubusersPane() {
     const res = await api(`/api/servers/${s.id}/subusers`);
     const subs = res.subusers || [];
     pane.innerHTML = `
-      <div class="card-header">
-        <h3 class="card-title">Subusers</h3>
-      </div>
+      <div class="card-header"><h3 class="card-title">Subusers</h3></div>
       <form id="subuser-form" class="flex-row" style="margin-bottom:14px">
         <input class="input" id="sub-ident" required placeholder="Username or email of client account" style="max-width:340px" />
         <button class="btn btn-primary" type="submit">Add Subuser</button>
@@ -1059,8 +1647,8 @@ async function loadSubusersPane() {
               subs.length
                 ? subs
                     .map(
-                      (sub) => `
-                  <tr>
+                      (sub, i) => `
+                  <tr style="--stagger:${i}">
                     <td>${esc(sub.username)}</td>
                     <td class="muted">${esc(sub.email)}</td>
                     <td class="mono" style="font-size:12px">${esc(sub.permissions.join(", "))}</td>
@@ -1100,14 +1688,14 @@ async function loadSubusersPane() {
 }
 
 // ======================================================================
-// Client: Account & API Keys
+// Account & API Keys
 // ======================================================================
 function renderAccount() {
   const u = state.user;
   const keys = state.cache.apiKeys || [];
   return `
     <div class="grid-2">
-      <div class="card">
+      <div class="card" style="--stagger:0">
         <div class="card-header"><h3 class="card-title">Profile Settings</h3></div>
         <form id="profile-form">
           <div class="form-group">
@@ -1122,7 +1710,7 @@ function renderAccount() {
         </form>
       </div>
 
-      <div class="card">
+      <div class="card" style="--stagger:1">
         <div class="card-header"><h3 class="card-title">Change Password</h3></div>
         <form id="pw-form">
           <div class="form-group">
@@ -1138,7 +1726,7 @@ function renderAccount() {
       </div>
     </div>
 
-    <div class="card mt-3">
+    <div class="card mt-3" style="--stagger:2">
       <div class="card-header">
         <h3 class="card-title">API Keys</h3>
         <button class="btn btn-primary btn-sm" id="create-key-btn">+ Generate API Key</button>
@@ -1151,8 +1739,8 @@ function renderAccount() {
               keys.length
                 ? keys
                     .map(
-                      (k) => `
-                  <tr>
+                      (k, i) => `
+                  <tr style="--stagger:${i}">
                     <td>${esc(k.name)}</td>
                     <td class="mono">${esc(k.key_prefix)}...</td>
                     <td><span class="role-badge role-${esc(k.role_scope)}">${esc(k.role_scope)}</span></td>
@@ -1182,22 +1770,22 @@ function renderAdminOverview() {
 
   return `
     <div class="grid-4">
-      <div class="card">
+      <div class="card" style="--stagger:0">
         <div class="kpi-label">Nodes Online</div>
         <div class="kpi-val">${st.nodes_online} / ${st.nodes_total}</div>
         <div class="kpi-sub">Linked daemon hosts</div>
       </div>
-      <div class="card">
-        <div class="kpi-label">Active Servers</div>
+      <div class="card" style="--stagger:1">
+        <div class="kpi-label">Running Servers</div>
         <div class="kpi-val">${st.servers_running} / ${st.servers_total}</div>
         <div class="kpi-sub">${st.allocations_used} / ${st.allocations_total} ports assigned</div>
       </div>
-      <div class="card">
+      <div class="card" style="--stagger:2">
         <div class="kpi-label">Accounts</div>
         <div class="kpi-val">${st.users}</div>
         <div class="kpi-sub">${st.clients} clients • ${st.admins} admins</div>
       </div>
-      <div class="card">
+      <div class="card" style="--stagger:3">
         <div class="kpi-label">Linked Domains</div>
         <div class="kpi-val">${st.domains_total}</div>
         <div class="kpi-sub">Custom & subdomains</div>
@@ -1205,19 +1793,33 @@ function renderAdminOverview() {
     </div>
 
     <div class="grid-2 mt-3">
-      <div class="card">
-        <h3 class="card-title">Cluster Capacity</h3>
-        <div class="mt-2">
-          <div class="flex-between"><span>Memory Allocated</span><span class="mono">${fmtMb(st.allocated_memory_mb)} / ${fmtMb(st.total_memory_mb)} (${memPct}%)</span></div>
-          <div class="progress-bar"><div class="progress-fill" style="width:${memPct}%"></div></div>
+      <div class="card" style="--stagger:4">
+        <h3 class="card-title">Cluster Resource Allocation</h3>
+        <div class="grid-2 mt-2">
+          <div class="gauge-wrap">
+            ${svgGauge(memPct, 64)}
+            <div>
+              <div class="kpi-label">Memory</div>
+              <strong>${fmtMb(st.allocated_memory_mb)}</strong>
+              <div class="kpi-sub">of ${fmtMb(st.total_memory_mb)}</div>
+            </div>
+          </div>
+          <div class="gauge-wrap">
+            ${svgGauge(diskPct, 64)}
+            <div>
+              <div class="kpi-label">Disk Storage</div>
+              <strong>${fmtMb(st.allocated_disk_mb)}</strong>
+              <div class="kpi-sub">of ${fmtMb(st.total_disk_mb)}</div>
+            </div>
+          </div>
         </div>
         <div class="mt-3">
-          <div class="flex-between"><span>Disk Allocated</span><span class="mono">${fmtMb(st.allocated_disk_mb)} / ${fmtMb(st.total_disk_mb)} (${diskPct}%)</span></div>
-          <div class="progress-bar"><div class="progress-fill" style="width:${diskPct}%"></div></div>
+          <div class="flex-between"><span>RAM Allocation</span><span class="mono">${memPct}%</span></div>
+          <div class="progress-bar"><div class="progress-fill" style="width:${memPct}%"></div></div>
         </div>
       </div>
 
-      <div class="card">
+      <div class="card" style="--stagger:5">
         <div class="card-header">
           <h3 class="card-title">Node Health</h3>
           <button class="btn btn-sm" id="ov-go-nodes">Manage Nodes →</button>
@@ -1238,16 +1840,16 @@ function renderAdminOverview() {
       </div>
     </div>
 
-    <div class="card mt-3">
-      <h3 class="card-title" style="margin-bottom:10px">Recent Audit Activity</h3>
+    <div class="card mt-3" style="--stagger:6">
+      <h3 class="card-title" style="margin-bottom:10px">Recent Cluster Activity</h3>
       <div class="table-wrap">
         <table>
           <thead><tr><th>Event</th><th>User</th><th>Time</th></tr></thead>
           <tbody>
             ${(ov.recent_activity || [])
               .map(
-                (a) =>
-                  `<tr><td class="mono">${esc(a.event)}</td><td>${esc(a.username || "system")}</td><td class="muted">${fmtTime(a.created_at)}</td></tr>`
+                (a, i) =>
+                  `<tr style="--stagger:${i}"><td class="mono">${esc(a.event)}</td><td>${esc(a.username || "system")}</td><td class="muted">${fmtTime(a.created_at)}</td></tr>`
               )
               .join("")}
           </tbody>
@@ -1266,12 +1868,12 @@ function renderAdminNodes() {
     </div>
     <div class="grid-2">
       ${nodes
-        .map((n) => {
+        .map((n, idx) => {
           const tel = n.telemetry || {};
           const cpu = tel.cpu_percent !== undefined ? `${tel.cpu_percent}%` : "—";
           const ram = tel.memory_total_mb ? `${fmtMb(tel.memory_used_mb)} / ${fmtMb(tel.memory_total_mb)}` : `${fmtMb(n.memory_mb)} cap`;
           return `
-            <div class="card">
+            <div class="card" style="--stagger:${idx}">
               <div class="flex-between">
                 <div>
                   <div style="font-size:16px;font-weight:700">${esc(n.name)}</div>
@@ -1279,7 +1881,7 @@ function renderAdminNodes() {
                 </div>
                 ${statusPill(n.status)}
               </div>
-              <div class="grid-3 mt-2" style="font-size:12px;background:var(--bg-root);padding:10px;border-radius:8px;border:1px solid var(--border)">
+              <div class="grid-3 mt-2" style="font-size:12px;background:var(--bg-input);padding:10px;border-radius:10px;border:1px solid var(--border)">
                 <div><div class="muted">CPU</div><strong>${esc(cpu)}</strong></div>
                 <div><div class="muted">RAM</div><strong>${esc(ram)}</strong></div>
                 <div><div class="muted">Ports</div><strong>${n.allocations_used}/${n.allocations_total} used</strong></div>
@@ -1314,10 +1916,10 @@ function renderAdminServers() {
           <thead><tr><th>Server</th><th>Owner</th><th>Node & Port</th><th>Egg</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody>
             ${srvs
-              .map((s) => {
+              .map((s, i) => {
                 const port = s.primary_allocation ? `:${s.primary_allocation.port}` : "";
                 return `
-                  <tr>
+                  <tr style="--stagger:${i}">
                     <td>
                       <a href="#" class="admin-open-srv" data-id="${s.id}"><strong>${esc(s.name)}</strong></a>
                       <div class="mono muted" style="font-size:11px">${esc(s.uuid.slice(0, 12))}</div>
@@ -1356,8 +1958,8 @@ function renderAdminUsers() {
           <tbody>
             ${users
               .map(
-                (u) => `
-              <tr>
+                (u, i) => `
+              <tr style="--stagger:${i}">
                 <td class="mono">#${u.id}</td>
                 <td><strong>${esc(u.username)}</strong></td>
                 <td class="muted">${esc(u.email)}</td>
@@ -1387,9 +1989,9 @@ function renderAdminDomains() {
   const { base_domains = [], domains = [] } = state.cache.adminDomains;
   return `
     <div class="grid-2">
-      <div class="card">
+      <div class="card" style="--stagger:0">
         <div class="card-header"><h3 class="card-title">Add Wildcard Base Domain</h3></div>
-        <p class="muted" style="font-size:12.5px;margin-top:0">Clients can claim 1-click subdomains (e.g., <code>srv1.play.yourdomain.com</code>) under any base domain listed here.</p>
+        <p class="muted" style="font-size:12.5px;margin-top:0">Clients can claim 1-click subdomains (e.g., <code>srv1.play.yourdomain.com</code>) under any base domain.</p>
         <form id="base-domain-form">
           <div class="form-group">
             <label class="form-label">Base Domain</label>
@@ -1413,7 +2015,7 @@ function renderAdminDomains() {
         </form>
       </div>
 
-      <div class="card">
+      <div class="card" style="--stagger:1">
         <div class="card-header"><h3 class="card-title">Configured Base Domains</h3></div>
         ${
           base_domains.length
@@ -1435,7 +2037,7 @@ function renderAdminDomains() {
       </div>
     </div>
 
-    <div class="card mt-3">
+    <div class="card mt-3" style="--stagger:2">
       <div class="card-header"><h3 class="card-title">All Linked Server Domains (${domains.length})</h3></div>
       <div class="table-wrap">
         <table>
@@ -1445,8 +2047,8 @@ function renderAdminDomains() {
               domains.length
                 ? domains
                     .map(
-                      (d) => `
-                  <tr>
+                      (d, i) => `
+                  <tr style="--stagger:${i}">
                     <td class="mono"><strong>${esc(d.domain_name)}</strong></td>
                     <td>${esc(d.server_name)}</td>
                     <td>${esc(d.owner_username)}</td>
@@ -1476,8 +2078,8 @@ function renderAdminEggs() {
     <div class="grid-2">
       ${eggs
         .map(
-          (e) => `
-        <div class="card">
+          (e, idx) => `
+        <div class="card" style="--stagger:${idx}">
           <div class="flex-between">
             <div>
               <div style="font-weight:700;font-size:15px">${esc(e.name)}</div>
@@ -1505,8 +2107,8 @@ function renderAdminActivity() {
           <tbody>
             ${logs
               .map(
-                (a) => `
-              <tr>
+                (a, i) => `
+              <tr style="--stagger:${i}">
                 <td class="mono">${esc(a.event)}</td>
                 <td>${esc(a.username || "system")}</td>
                 <td class="mono muted">${esc(a.ip_address || "—")}</td>
@@ -1527,6 +2129,40 @@ function renderAdminActivity() {
 // ======================================================================
 function bindPageEvents() {
   if (state.route === "servers") {
+    const searchEl = document.getElementById("srv-search");
+    if (searchEl) {
+      searchEl.oninput = (e) => {
+        state.serverSearch = e.target.value;
+        renderShell();
+        const nextInp = document.getElementById("srv-search");
+        if (nextInp) {
+          nextInp.focus();
+          nextInp.setSelectionRange(nextInp.value.length, nextInp.value.length);
+        }
+      };
+    }
+    document.querySelectorAll("[data-srv-filter]").forEach((b) => {
+      b.onclick = () => {
+        state.serverFilter = b.getAttribute("data-srv-filter");
+        renderShell();
+      };
+    });
+    const bs = document.getElementById("bulk-start-btn");
+    const bp = document.getElementById("bulk-stop-btn");
+    if (bs) {
+      bs.onclick = async () => {
+        await api("/api/servers/bulk-power", { method: "POST", body: { action: "start" } });
+        toast("Sent start command to all eligible servers");
+        loadRouteData();
+      };
+    }
+    if (bp) {
+      bp.onclick = async () => {
+        await api("/api/servers/bulk-power", { method: "POST", body: { action: "stop" } });
+        toast("Sent stop command to all eligible servers");
+        loadRouteData();
+      };
+    }
     document.querySelectorAll("[data-open-server]").forEach((el) => {
       el.onclick = () => navigate("server-detail", { serverId: el.getAttribute("data-open-server") });
     });
@@ -1565,6 +2201,18 @@ function bindPageEvents() {
           }
         };
       });
+      document.querySelectorAll(".quick-cmd-btn").forEach((btn) => {
+        btn.onclick = async () => {
+          try {
+            await api(`/api/servers/${s.id}/command`, {
+              method: "POST",
+              body: { command: btn.getAttribute("data-cmd") },
+            });
+          } catch (err) {
+            toast(err.message, "err");
+          }
+        };
+      });
       const cmdForm = document.getElementById("console-cmd-form");
       if (cmdForm) {
         cmdForm.onsubmit = async (e) => {
@@ -1583,13 +2231,13 @@ function bindPageEvents() {
       const seedBtn = document.getElementById("seed-demo-btn");
       if (seedBtn) {
         seedBtn.onclick = async () => {
-          const demoCode = `import http.server, os, sys, threading, time\n\nport = int(os.environ.get("SERVER_PORT", "8090"))\nprint(f"Demo server booting on port {port}...", flush=True)\n\nclass Handler(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        body = b"Hello from PteroLite Server!\\n"\n        self.send_response(200)\n        self.send_header("Content-Type", "text/plain")\n        self.send_header("Content-Length", str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n\nhttpd = http.server.ThreadingHTTPServer(("0.0.0.0", port), Handler)\nthreading.Thread(target=httpd.serve_forever, daemon=True).start()\nprint(f"HTTP listener active at http://127.0.0.1:{port}", flush=True)\n\nfor line in sys.stdin:\n    cmd = line.strip()\n    print(f"Executed console command: {cmd}", flush=True)\n    if cmd in ("stop", "quit", "exit"):\n        break\n`;
+          const demoCode = `import http.server, os, sys, threading\n\nport = int(os.environ.get("SERVER_PORT", "8090"))\nprint(f"[Rainy Clouds App] Booting on port {port}...", flush=True)\n\nclass Handler(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        body = b"Hello from Rainy Clouds!\\n"\n        self.send_response(200)\n        self.send_header("Content-Type", "text/plain")\n        self.send_header("Content-Length", str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n\nhttpd = http.server.ThreadingHTTPServer(("0.0.0.0", port), Handler)\nthreading.Thread(target=httpd.serve_forever, daemon=True).start()\nprint(f"HTTP listener active at http://127.0.0.1:{port}", flush=True)\n\nfor line in sys.stdin:\n    cmd = line.strip()\n    print(f"Executed console command: {cmd}", flush=True)\n    if cmd in ("stop", "quit", "exit"):\n        break\n`;
           try {
             await api(`/api/servers/${s.id}/files/content`, {
               method: "PUT",
               body: { path: "/main.py", content: demoCode },
             });
-            toast("Starter main.py created! Click Start to run it.");
+            toast("Starter main.py created! Click Start to boot it.");
           } catch (err) {
             toast(err.message, "err");
           }
@@ -1598,6 +2246,14 @@ function bindPageEvents() {
     }
 
     if (state.serverTab === "startup" && s) {
+      const wipeBtn = document.getElementById("wipe-srv-btn");
+      if (wipeBtn) {
+        wipeBtn.onclick = async () => {
+          if (!confirm("Wipe ALL files inside this server's volume? This cannot be undone.")) return;
+          await api(`/api/servers/${s.id}/wipe`, { method: "POST" });
+          toast("Server volume wiped cleanly");
+        };
+      }
       const form = document.getElementById("startup-form");
       if (form) {
         form.onsubmit = async (e) => {
@@ -1795,11 +2451,9 @@ function bindPageEvents() {
         openNodeLinkModal(res.node, res.link);
       };
     });
-
     document.querySelectorAll(".node-alloc-btn").forEach((b) => {
       b.onclick = () => openAllocationsModal(b.getAttribute("data-id"));
     });
-
     document.querySelectorAll(".node-ping-btn").forEach((b) => {
       b.onclick = async () => {
         try {
@@ -1812,7 +2466,6 @@ function bindPageEvents() {
         }
       };
     });
-
     document.querySelectorAll(".node-del-btn").forEach((b) => {
       b.onclick = async () => {
         if (!confirm("Delete this node?")) return;
@@ -2062,7 +2715,7 @@ function openNodeLinkModal(node, link) {
   showModal(
     `Link Node — ${node.name}`,
     `
-      <p class="muted" style="margin-top:0">Run this single command on the node machine to link it to this panel immediately:</p>
+      <p class="muted" style="margin-top:0">Run this single command on the node machine to link it to Rainy Clouds immediately:</p>
       <div class="form-group">
         <div class="flex-between"><label class="form-label">One-Line CLI Link Command</label><button class="btn btn-sm" id="cp-cli">Copy</button></div>
         <pre class="code-block">${esc(link.cli_command)}</pre>

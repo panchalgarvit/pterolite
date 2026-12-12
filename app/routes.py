@@ -512,6 +512,45 @@ class ApiRouter:
                 servers.append(_fetch_server_bundle(self.db, srv_dict, perms))
             return ok({"servers": servers})
 
+        if parts == ["bulk-power"] and method == "POST":
+            action = str(body.get("action") or "").lower()
+            if action not in ("start", "stop", "restart", "kill"):
+                return err("Invalid power action", 400)
+            with self.db.read() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT s.id FROM servers s
+                    LEFT JOIN server_subusers su ON su.server_id = s.id AND su.user_id = ?
+                    WHERE (s.owner_id = ? OR su.user_id = ? OR ? = 'admin') AND s.suspended = 0
+                    """,
+                    (user["id"], user["id"], user["id"], user["role"]),
+                ).fetchall()
+            results = []
+            for r in rows:
+                srv_item, p_item = get_server_access(self.db, user, r["id"])
+                if not srv_item or "power" not in p_item:
+                    continue
+                try:
+                    runtime_payload = _build_node_runtime_payload(self.db, srv_item)
+                    res = call_node(
+                        srv_item,
+                        "POST",
+                        f"/api/servers/{srv_item['uuid']}/power",
+                        {"action": action, "server": runtime_payload},
+                        timeout=4.0,
+                    )
+                    new_status = res.get("status") or ("starting" if action in ("start", "restart") else "stopping")
+                    with self.db.write() as conn:
+                        conn.execute(
+                            "UPDATE servers SET status = ?, updated_at = ? WHERE id = ?",
+                            (new_status, utc_now(), srv_item["id"]),
+                        )
+                    self.hub.publish(srv_item["uuid"], "status", {"status": new_status})
+                    results.append({"id": srv_item["id"], "ok": True, "status": new_status})
+                except NodeClientError as exc:
+                    results.append({"id": srv_item["id"], "ok": False, "error": str(exc)})
+            return ok({"results": results})
+
         server_ident = parts[0]
         srv, perms = get_server_access(self.db, user, server_ident)
         if not srv:
@@ -928,6 +967,188 @@ class ApiRouter:
                     ).fetchall()
                 ]
             return ok({"activity": logs})
+
+        if sub == "schedules":
+            if "startup" not in perms and "power" not in perms:
+                return err("Missing schedule permissions", 403)
+            if len(parts) == 2 and method == "GET":
+                with self.db.read() as conn:
+                    items = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM schedules WHERE server_id = ? ORDER BY id DESC",
+                            (srv["id"],),
+                        ).fetchall()
+                    ]
+                for it in items:
+                    it["enabled"] = bool(it["enabled"])
+                return ok({"schedules": items})
+
+            if len(parts) == 2 and method == "POST":
+                name = str(body.get("name") or "").strip()
+                action = str(body.get("action") or "restart").lower()
+                payload = str(body.get("payload") or "").strip()
+                interval_minutes = max(1, min(43200, int(body.get("interval_minutes") or 60)))
+                if not name:
+                    return err("Schedule name is required", 400)
+                if action not in ("start", "stop", "restart", "command"):
+                    return err("Invalid action (start, stop, restart, command)", 400)
+                if action == "command" and not payload:
+                    return err("Command payload is required for command schedules", 400)
+                now = utc_now()
+                with self.db.write() as conn:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO schedules (server_id, name, action, payload, interval_minutes, enabled, next_run_at, created_at)
+                        VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                        """,
+                        (srv["id"], name, action, payload, interval_minutes, now + interval_minutes * 60, now),
+                    )
+                    sched = row_to_dict(conn.execute("SELECT * FROM schedules WHERE id = ?", (cur.lastrowid,)).fetchone())
+                sched["enabled"] = bool(sched["enabled"])
+                log_activity(self.db, "server.schedule.create", user_id=user["id"], server_id=srv["id"], detail={"name": name}, ip_address=client_ip)
+                return ok({"schedule": sched}, status=201)
+
+            if len(parts) >= 3 and parts[2].isdigit():
+                sched_id = int(parts[2])
+                if len(parts) == 3 and method == "PUT":
+                    enabled = 1 if body.get("enabled", True) else 0
+                    with self.db.write() as conn:
+                        cur = conn.execute(
+                            "UPDATE schedules SET enabled = ? WHERE id = ? AND server_id = ?",
+                            (enabled, sched_id, srv["id"]),
+                        )
+                        if cur.rowcount == 0:
+                            return err("Schedule not found", 404)
+                        sched = row_to_dict(conn.execute("SELECT * FROM schedules WHERE id = ?", (sched_id,)).fetchone())
+                    sched["enabled"] = bool(sched["enabled"])
+                    return ok({"schedule": sched})
+
+                if len(parts) == 4 and parts[3] == "run" and method == "POST":
+                    with self.db.read() as conn:
+                        sched = row_to_dict(
+                            conn.execute(
+                                "SELECT * FROM schedules WHERE id = ? AND server_id = ?",
+                                (sched_id, srv["id"]),
+                            ).fetchone()
+                        )
+                    if not sched:
+                        return err("Schedule not found", 404)
+                    try:
+                        run_schedule_task(self.db, self.hub, srv, sched)
+                    except NodeClientError as exc:
+                        return err(str(exc), exc.status_code)
+                    log_activity(self.db, "server.schedule.run", user_id=user["id"], server_id=srv["id"], detail={"name": sched["name"]}, ip_address=client_ip)
+                    return ok({"executed": True})
+
+                if len(parts) == 3 and method == "DELETE":
+                    with self.db.write() as conn:
+                        cur = conn.execute(
+                            "DELETE FROM schedules WHERE id = ? AND server_id = ?",
+                            (sched_id, srv["id"]),
+                        )
+                    if cur.rowcount == 0:
+                        return err("Schedule not found", 404)
+                    return ok({"deleted": True})
+
+        if sub == "backups":
+            if "files" not in perms:
+                return err("Missing 'files' permission for backups", 403)
+            if len(parts) == 2 and method == "GET":
+                with self.db.read() as conn:
+                    items = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM backups WHERE server_id = ? ORDER BY created_at DESC",
+                            (srv["id"],),
+                        ).fetchall()
+                    ]
+                return ok({"backups": items})
+
+            if len(parts) == 2 and method == "POST":
+                name = str(body.get("name") or f"Backup {utc_now()}").strip()[:80]
+                b_uuid = str(uuid.uuid4())
+                try:
+                    res = call_node(
+                        srv,
+                        "POST",
+                        f"/api/servers/{srv['uuid']}/backups/create",
+                        {"backup_uuid": b_uuid},
+                        timeout=30.0,
+                    )
+                except NodeClientError as exc:
+                    return err(str(exc), exc.status_code)
+                now = utc_now()
+                with self.db.write() as conn:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO backups (server_id, uuid, name, size_bytes, status, created_at)
+                        VALUES (?, ?, ?, ?, 'completed', ?)
+                        """,
+                        (srv["id"], b_uuid, name, int(res.get("size_bytes") or 0), now),
+                    )
+                    bkp = row_to_dict(conn.execute("SELECT * FROM backups WHERE id = ?", (cur.lastrowid,)).fetchone())
+                log_activity(self.db, "server.backup.create", user_id=user["id"], server_id=srv["id"], detail={"name": name}, ip_address=client_ip)
+                return ok({"backup": bkp}, status=201)
+
+            if len(parts) == 4 and parts[2].isdigit() and parts[3] == "restore" and method == "POST":
+                bid = int(parts[2])
+                with self.db.read() as conn:
+                    bkp = row_to_dict(
+                        conn.execute(
+                            "SELECT * FROM backups WHERE id = ? AND server_id = ?",
+                            (bid, srv["id"]),
+                        ).fetchone()
+                    )
+                if not bkp:
+                    return err("Backup not found", 404)
+                try:
+                    call_node(
+                        srv,
+                        "POST",
+                        f"/api/servers/{srv['uuid']}/backups/restore",
+                        {"backup_uuid": bkp["uuid"]},
+                        timeout=30.0,
+                    )
+                except NodeClientError as exc:
+                    return err(str(exc), exc.status_code)
+                with self.db.write() as conn:
+                    conn.execute("UPDATE servers SET status = 'offline', updated_at = ? WHERE id = ?", (utc_now(), srv["id"]))
+                self.hub.publish(srv["uuid"], "status", {"status": "offline"})
+                log_activity(self.db, "server.backup.restore", user_id=user["id"], server_id=srv["id"], detail={"name": bkp["name"]}, ip_address=client_ip)
+                return ok({"restored": True})
+
+            if len(parts) == 3 and parts[2].isdigit() and method == "DELETE":
+                bid = int(parts[2])
+                with self.db.read() as conn:
+                    bkp = row_to_dict(
+                        conn.execute(
+                            "SELECT * FROM backups WHERE id = ? AND server_id = ?",
+                            (bid, srv["id"]),
+                        ).fetchone()
+                    )
+                if not bkp:
+                    return err("Backup not found", 404)
+                try:
+                    call_node(srv, "POST", f"/api/servers/{srv['uuid']}/backups/delete", {"backup_uuid": bkp["uuid"]})
+                except NodeClientError:
+                    pass
+                with self.db.write() as conn:
+                    conn.execute("DELETE FROM backups WHERE id = ?", (bid,))
+                return ok({"deleted": True})
+
+        if sub == "wipe" and method == "POST":
+            if "files" not in perms or "power" not in perms:
+                return err("Missing permissions to wipe server volume", 403)
+            try:
+                call_node(srv, "POST", f"/api/servers/{srv['uuid']}/wipe", {})
+            except NodeClientError as exc:
+                return err(str(exc), exc.status_code)
+            with self.db.write() as conn:
+                conn.execute("UPDATE servers SET status = 'offline', updated_at = ? WHERE id = ?", (utc_now(), srv["id"]))
+            self.hub.publish(srv["uuid"], "status", {"status": "offline"})
+            log_activity(self.db, "server.wipe", user_id=user["id"], server_id=srv["id"], ip_address=client_ip)
+            return ok({"wiped": True})
 
         return err("Not found", 404)
 
@@ -1736,3 +1957,40 @@ class ApiRouter:
             return ok({"received": len(lines)})
 
         return err("Not found", 404)
+
+
+def run_schedule_task(
+    db: Database,
+    hub: ConsoleHub,
+    srv: dict[str, Any],
+    sched: dict[str, Any],
+) -> None:
+    """Execute a scheduled server action (`start`, `stop`, `restart`, or `command`)."""
+    action = sched["action"]
+    now = utc_now()
+    if action in ("start", "stop", "restart"):
+        runtime_payload = _build_node_runtime_payload(db, srv)
+        res = call_node(
+            srv,
+            "POST",
+            f"/api/servers/{srv['uuid']}/power",
+            {"action": action, "server": runtime_payload},
+        )
+        new_status = res.get("status") or ("starting" if action in ("start", "restart") else "stopping")
+        with db.write() as conn:
+            conn.execute(
+                "UPDATE servers SET status = ?, updated_at = ? WHERE id = ?",
+                (new_status, now, srv["id"]),
+            )
+        hub.publish(srv["uuid"], "status", {"status": new_status})
+    elif action == "command":
+        cmd = str(sched.get("payload") or "").strip()
+        if cmd:
+            call_node(srv, "POST", f"/api/servers/{srv['uuid']}/command", {"command": cmd})
+            hub.publish(srv["uuid"], "log", {"ts": now, "stream": "stdin", "text": f"[Schedule] > {cmd}"})
+
+    with db.write() as conn:
+        conn.execute(
+            "UPDATE schedules SET last_run_at = ?, next_run_at = ? WHERE id = ?",
+            (now, now + int(sched["interval_minutes"]) * 60, sched["id"]),
+        )

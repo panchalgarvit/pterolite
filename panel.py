@@ -16,9 +16,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from app.auth import authenticate_request, get_server_access
-from app.db import Database, utc_now
-from app.node_client import ConsoleHub
-from app.routes import ApiRouter
+from app.db import Database, log_activity, utc_now
+from app.node_client import ConsoleHub, NodeClientError
+from app.routes import ApiRouter, run_schedule_task
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(ROOT_DIR, "static")
@@ -282,6 +282,64 @@ def start_node_watchdog(db: Database, stop_event: threading.Event, stale_seconds
     return t
 
 
+def start_schedule_runner(db: Database, hub: ConsoleHub, stop_event: threading.Event) -> threading.Thread:
+    """Periodically executes due server schedules."""
+
+    def _loop() -> None:
+        while not stop_event.wait(15.0):
+            now = utc_now()
+            with db.read() as conn:
+                due = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT sc.*, s.uuid, s.name AS srv_name, s.node_id, s.egg_id, s.memory_mb,
+                               s.disk_mb, s.cpu_limit, s.startup_command, s.env_json, s.suspended,
+                               n.fqdn AS node_fqdn, n.scheme AS node_scheme, n.daemon_port AS node_daemon_port,
+                               n.token_id AS node_token_id, n.token_secret AS node_token_secret,
+                               e.name AS egg_name, e.stop_command AS egg_stop_command
+                        FROM schedules sc
+                        JOIN servers s ON s.id = sc.server_id
+                        JOIN nodes n ON n.id = s.node_id
+                        JOIN eggs e ON e.id = s.egg_id
+                        WHERE sc.enabled = 1 AND sc.next_run_at <= ? AND s.suspended = 0
+                        """,
+                        (now,),
+                    ).fetchall()
+                ]
+            for row in due:
+                srv = {
+                    "id": row["server_id"],
+                    "uuid": row["uuid"],
+                    "name": row["srv_name"],
+                    "memory_mb": row["memory_mb"],
+                    "disk_mb": row["disk_mb"],
+                    "cpu_limit": row["cpu_limit"],
+                    "startup_command": row["startup_command"],
+                    "env_json": row["env_json"],
+                    "node_fqdn": row["node_fqdn"],
+                    "node_scheme": row["node_scheme"],
+                    "node_daemon_port": row["node_daemon_port"],
+                    "node_token_id": row["node_token_id"],
+                    "node_token_secret": row["node_token_secret"],
+                    "egg_name": row["egg_name"],
+                    "egg_stop_command": row["egg_stop_command"],
+                }
+                try:
+                    run_schedule_task(db, hub, srv, row)
+                    log_activity(db, "server.schedule.auto", server_id=row["server_id"], detail={"name": row["name"]})
+                except NodeClientError:
+                    with db.write() as conn:
+                        conn.execute(
+                            "UPDATE schedules SET next_run_at = ? WHERE id = ?",
+                            (now + int(row["interval_minutes"]) * 60, row["id"]),
+                        )
+
+    t = threading.Thread(target=_loop, name="schedule-runner", daemon=True)
+    t.start()
+    return t
+
+
 def run_panel(host: str = "0.0.0.0", port: int = 8080, db_path: str | None = None) -> None:
     resolved_db = db_path or os.path.join(ROOT_DIR, "data", "panel.db")
     db = Database(resolved_db)
@@ -289,11 +347,12 @@ def run_panel(host: str = "0.0.0.0", port: int = 8080, db_path: str | None = Non
     server = PanelServer((host, port), db, hub)
     stop_event = threading.Event()
     start_node_watchdog(db, stop_event)
+    start_schedule_runner(db, hub, stop_event)
 
-    print(f"[PteroLite Panel] Listening on http://{host}:{port}")
-    print(f"[PteroLite Panel] Database: {resolved_db}")
-    print("[PteroLite Panel] Default Admin : admin@pterolite.local / admin123")
-    print("[PteroLite Panel] Default Client: client@pterolite.local / client123")
+    print(f"[Rainy Clouds] Listening on http://{host}:{port}")
+    print(f"[Rainy Clouds] Database: {resolved_db}")
+    print("[Rainy Clouds] Default Admin : admin@pterolite.local / admin123")
+    print("[Rainy Clouds] Default Client: client@pterolite.local / client123")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

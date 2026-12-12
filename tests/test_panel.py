@@ -317,7 +317,75 @@ class PteroLiteIntegrationTest(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             self.assertEqual(resp.read().decode("utf-8"), "PTEROLITE_PROXY_OK")
 
-        # 8. Stop server cleanly
+        # 8. Schedules & Backups
+        st, sched_res = http_json(
+            f"{self.panel_url}/api/servers/{srv_id}/schedules",
+            "POST",
+            {"name": "Scheduled Echo", "action": "command", "payload": "sched_ok", "interval_minutes": 15},
+            token=client_tok,
+        )
+        self.assertEqual(st, 201)
+        sched_id = sched_res["schedule"]["id"]
+
+        st, _ = http_json(
+            f"{self.panel_url}/api/servers/{srv_id}/schedules/{sched_id}/run",
+            "POST",
+            token=client_tok,
+        )
+        self.assertEqual(st, 200)
+        found_sched = False
+        for _ in range(20):
+            _, hist = http_json(
+                f"{self.panel_url}/api/servers/{srv_id}/console/history",
+                "GET",
+                token=client_tok,
+            )
+            if any("GOT_CMD:sched_ok" in line.get("text", "") for line in hist.get("lines", [])):
+                found_sched = True
+                break
+            time.sleep(0.15)
+        self.assertTrue(found_sched, "Schedule command did not execute")
+
+        # Create zip backup, wipe volume, restore backup, verify main.py returns
+        st, bkp_res = http_json(
+            f"{self.panel_url}/api/servers/{srv_id}/backups",
+            "POST",
+            {"name": "Pre-wipe snapshot"},
+            token=client_tok,
+        )
+        self.assertEqual(st, 201)
+        bkp_id = bkp_res["backup"]["id"]
+        self.assertGreater(bkp_res["backup"]["size_bytes"], 0)
+
+        st, _ = http_json(
+            f"{self.panel_url}/api/servers/{srv_id}/wipe",
+            "POST",
+            token=client_tok,
+        )
+        self.assertEqual(st, 200)
+        st, files_after_wipe = http_json(
+            f"{self.panel_url}/api/servers/{srv_id}/files?path=/",
+            "GET",
+            token=client_tok,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(files_after_wipe["entries"], [])
+
+        st, _ = http_json(
+            f"{self.panel_url}/api/servers/{srv_id}/backups/{bkp_id}/restore",
+            "POST",
+            token=client_tok,
+        )
+        self.assertEqual(st, 200)
+        st, files_after_restore = http_json(
+            f"{self.panel_url}/api/servers/{srv_id}/files?path=/",
+            "GET",
+            token=client_tok,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(any(e["name"] == "main.py" for e in files_after_restore["entries"]))
+
+        # 9. Stop server cleanly (already stopped by wipe/restore, verify status)
         st, _ = http_json(
             f"{self.panel_url}/api/servers/{srv_id}/power",
             "POST",

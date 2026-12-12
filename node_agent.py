@@ -22,6 +22,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -319,13 +320,56 @@ class ManagedServer:
                 self.proc = None
                 self.started_at = None
             uptime = (utc_now() - self.started_at) if (alive and self.started_at) else 0
+            mem_mb = _get_proc_memory_mb(self.proc.pid) if (alive and self.proc) else 0.0
             return {
                 "status": self.status,
                 "stats": {
                     "pid": self.proc.pid if alive and self.proc else None,
                     "uptime_seconds": uptime,
+                    "memory_mb": mem_mb,
                 },
             }
+
+
+def _get_proc_memory_mb(pid: int) -> float:
+    """Return resident memory in MB for a given PID (zero dependencies)."""
+    if os.name == "nt":
+        try:
+            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("PageFaultCount", ctypes.c_ulong),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            h = ctypes.windll.kernel32.OpenProcess(0x0400 | 0x0010, False, pid)
+            if h:
+                try:
+                    pmc = PROCESS_MEMORY_COUNTERS()
+                    pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
+                    if ctypes.windll.psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+                        return round(pmc.WorkingSetSize / (1024 * 1024), 1)
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(h)
+        except Exception:
+            pass
+    else:
+        try:
+            with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        kb = int(line.split()[1])
+                        return round(kb / 1024.0, 1)
+        except Exception:
+            pass
+    return 0.0
 
 
 # ----------------------------------------------------------------------
@@ -664,6 +708,65 @@ class NodeRequestHandler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                     return
+
+            if action == "backups" and len(parts) == 5 and method == "POST":
+                op = parts[4]
+                backup_uuid = str(body.get("backup_uuid") or "").strip()
+                if not backup_uuid or any(c in backup_uuid for c in "/\\.."):
+                    self._send_json(400, {"error": "Invalid backup_uuid"})
+                    return
+                backups_root = os.path.join(self.server.agent.volumes_dir, "_backups", srv_uuid)
+                os.makedirs(backups_root, exist_ok=True)
+                zip_path = os.path.join(backups_root, f"{backup_uuid}.zip")
+                try:
+                    if op == "create":
+                        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                            for root, _, files in os.walk(srv.volume_dir):
+                                for fname in files:
+                                    full = os.path.join(root, fname)
+                                    arc = os.path.relpath(full, srv.volume_dir)
+                                    zf.write(full, arc)
+                        size_bytes = os.path.getsize(zip_path) if os.path.isfile(zip_path) else 0
+                        self._send_json(200, {"created": True, "size_bytes": size_bytes})
+                        return
+                    if op == "restore":
+                        if not os.path.isfile(zip_path):
+                            self._send_json(404, {"error": "Backup archive not found on node"})
+                            return
+                        srv.kill()
+                        if os.path.isdir(srv.volume_dir):
+                            shutil.rmtree(srv.volume_dir, ignore_errors=True)
+                        os.makedirs(srv.volume_dir, exist_ok=True)
+                        with zipfile.ZipFile(zip_path, "r") as zf:
+                            for member in zf.infolist():
+                                target = _resolve_safe_path(srv.volume_dir, member.filename)
+                                if member.is_dir():
+                                    os.makedirs(target, exist_ok=True)
+                                else:
+                                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                                    with zf.open(member) as src, open(target, "wb") as dst:
+                                        shutil.copyfileobj(src, dst)
+                        self._send_json(200, {"restored": True})
+                        return
+                    if op == "delete":
+                        if os.path.isfile(zip_path):
+                            os.remove(zip_path)
+                        self._send_json(200, {"deleted": True})
+                        return
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                    return
+
+            if action == "wipe" and method == "POST":
+                srv.kill()
+                if os.path.isdir(srv.volume_dir):
+                    shutil.rmtree(srv.volume_dir, ignore_errors=True)
+                os.makedirs(srv.volume_dir, exist_ok=True)
+                self._send_json(200, {"wiped": True})
+                return
 
         self._send_json(404, {"error": "Not found"})
 

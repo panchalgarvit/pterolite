@@ -1,18 +1,42 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="cyan" data-motion="normal">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PteroLite — Lightweight Server & Node Panel</title>
+  <title>Rainy Clouds — Nebula Server & Node Panel</title>
   <link rel="stylesheet" href="/css/styles.css" />
 </head>
 <body>
+  <div class="nebula-backdrop" aria-hidden="true">
+    <div class="nebula-orb orb-1"></div>
+    <div class="nebula-orb orb-2"></div>
+    <div class="nebula-orb orb-3"></div>
+    <div class="nebula-grid"></div>
+    <canvas id="nebula-canvas"></canvas>
+  </div>
+
   <div id="toast-container" aria-live="polite"></div>
   <div id="modal-root"></div>
+  <div id="palette-root"></div>
+
   <div id="app">
     <div class="boot-screen">
-      <div class="spinner"></div>
-      <p>Loading PteroLite...</p>
+      <div class="rc-logo-lg">
+        <svg viewBox="0 0 64 64" width="56" height="56" class="cloud-svg">
+          <defs>
+            <linearGradient id="rcGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="var(--accent)" />
+              <stop offset="100%" stop-color="var(--accent-2)" />
+            </linearGradient>
+          </defs>
+          <path class="cloud-body" fill="url(#rcGrad)" d="M48 36H18a10 10 0 0 1-1.4-19.9A13 13 0 0 1 41.7 13a11 11 0 0 1 6.3 23Z"/>
+          <line class="rain-drop drop-1" x1="22" y1="42" x2="19" y2="52" stroke="var(--accent)" stroke-width="3" stroke-linecap="round"/>
+          <line class="rain-drop drop-2" x1="33" y1="42" x2="30" y2="55" stroke="var(--accent-2)" stroke-width="3" stroke-linecap="round"/>
+          <line class="rain-drop drop-3" x1="44" y1="42" x2="41" y2="52" stroke="var(--accent)" stroke-width="3" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <div class="boot-title">Rainy Clouds</div>
+      <div class="boot-sub">Initializing Nebula Control Interface...</div>
     </div>
   </div>
   <script type="module" src="/js/app.js"></script>

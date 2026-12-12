@@ -171,6 +171,29 @@ CREATE TABLE IF NOT EXISTS domains (
     created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS schedules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('start', 'stop', 'restart', 'command')) DEFAULT 'restart',
+    payload TEXT NOT NULL DEFAULT '',
+    interval_minutes INTEGER NOT NULL DEFAULT 60,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_run_at INTEGER,
+    next_run_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS backups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+    uuid TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'completed',
+    created_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS activity_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
@@ -187,6 +210,8 @@ CREATE INDEX IF NOT EXISTS idx_servers_owner ON servers(owner_id);
 CREATE INDEX IF NOT EXISTS idx_servers_node ON servers(node_id);
 CREATE INDEX IF NOT EXISTS idx_allocations_server ON allocations(server_id);
 CREATE INDEX IF NOT EXISTS idx_domains_server ON domains(server_id);
+CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);
+CREATE INDEX IF NOT EXISTS idx_backups_server ON backups(server_id);
 CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_logs(created_at DESC);
 """
 
