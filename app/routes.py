@@ -10,15 +10,19 @@ import uuid
 from typing import Any
 
 from app.auth import (
+    ALL_SERVER_PERMISSIONS,
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
     authenticate_node,
     authenticate_request,
+    build_totp_uri,
     create_api_key,
     create_session,
     extract_session_token,
+    generate_totp_secret,
     get_server_access,
     revoke_session,
+    verify_totp,
 )
 from app.db import (
     Database,
@@ -29,6 +33,13 @@ from app.db import (
     verify_password,
 )
 from app.dns_utils import generate_domain_configs, is_valid_domain, verify_domain_dns
+from app.modrinth import (
+    detect_server_mc_profile,
+    list_mc_versions,
+    resolve_compatible_version,
+    resolve_server_jar_url,
+    search_compatible_projects,
+)
 from app.node_client import ConsoleHub, NodeClientError, call_node, node_base_url
 
 
@@ -64,8 +75,15 @@ def _sanitize_user(row: dict[str, Any]) -> dict[str, Any]:
         "email": row["email"],
         "role": row["role"],
         "suspended": bool(row["suspended"]),
+        "totp_enabled": bool(row.get("totp_enabled", 0)),
         "created_at": row["created_at"],
     }
+
+
+def _get_panel_settings(db: Database) -> dict[str, str]:
+    with db.read() as conn:
+        rows = conn.execute("SELECT key, value FROM panel_settings").fetchall()
+    return {r["key"]: r["value"] for r in rows}
 
 
 def _sanitize_node(row: dict[str, Any], include_secret: bool = False) -> dict[str, Any]:
@@ -242,6 +260,19 @@ class ApiRouter:
         if section == "health" and method == "GET":
             return ok({"status": "ok", "time": utc_now()})
 
+        if section == "panel" and subparts == ["meta"] and method == "GET":
+            s = _get_panel_settings(self.db)
+            return ok(
+                {
+                    "panel_name": s.get("panel_name", "Rainy Clouds"),
+                    "announcement_text": s.get("announcement_text", ""),
+                    "announcement_type": s.get("announcement_type", "info"),
+                    "allow_registration": s.get("allow_registration", "1") == "1",
+                    "default_theme": s.get("default_theme", "cyan"),
+                    "maintenance_message": s.get("maintenance_message", ""),
+                }
+            )
+
         if section == "auth":
             return self._handle_auth(method, subparts, headers, body, client_ip)
 
@@ -291,8 +322,18 @@ class ApiRouter:
                 return err("Invalid credentials", 401)
             if user["suspended"]:
                 return err("This account is suspended. Contact an administrator.", 403)
+            if user.get("totp_enabled"):
+                code = str(body.get("totp_code") or "").strip()
+                if not code:
+                    return ApiResponse(
+                        status=200,
+                        body={"ok": True, "requires_2fa": True},
+                    )
+                if not verify_totp(user.get("totp_secret") or "", code):
+                    return err("Invalid 2FA verification code", 401)
 
-            token = create_session(self.db, user["id"])
+            ua = headers.get("User-Agent", "")
+            token = create_session(self.db, user["id"], ip_address=client_ip, user_agent=ua)
             log_activity(self.db, "auth.login", user_id=user["id"], ip_address=client_ip)
             cookie = (
                 f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; "
@@ -304,6 +345,9 @@ class ApiRouter:
             )
 
         if action == "register" and method == "POST":
+            settings = _get_panel_settings(self.db)
+            if settings.get("allow_registration", "1") != "1":
+                return err("Client self-registration is currently disabled by an administrator.", 403)
             username = str(body.get("username") or "").strip()
             email = str(body.get("email") or "").strip().lower()
             password = str(body.get("password") or "")
@@ -452,6 +496,96 @@ class ApiRouter:
                     return err("API key not found", 404)
                 return ok({"deleted": True})
 
+        if action == "2fa":
+            sub_op = parts[1] if len(parts) > 1 else ""
+            if sub_op == "setup" and method == "POST":
+                secret = generate_totp_secret()
+                with self.db.write() as conn:
+                    conn.execute(
+                        "UPDATE users SET totp_secret = ?, updated_at = ? WHERE id = ?",
+                        (secret, utc_now(), user["id"]),
+                    )
+                settings = _get_panel_settings(self.db)
+                uri = build_totp_uri(secret, user["email"], settings.get("panel_name", "Rainy Clouds"))
+                return ok({"secret": secret, "otpauth_uri": uri})
+
+            if sub_op == "enable" and method == "POST":
+                code = str(body.get("code") or "").strip()
+                with self.db.read() as conn:
+                    row = conn.execute("SELECT totp_secret FROM users WHERE id = ?", (user["id"],)).fetchone()
+                if not row or not row["totp_secret"]:
+                    return err("Run 2FA setup first", 400)
+                if not verify_totp(row["totp_secret"], code):
+                    return err("Invalid 6-digit TOTP code", 400)
+                with self.db.write() as conn:
+                    conn.execute("UPDATE users SET totp_enabled = 1, updated_at = ? WHERE id = ?", (utc_now(), user["id"]))
+                log_activity(self.db, "account.2fa_enable", user_id=user["id"], ip_address=client_ip)
+                return ok({"totp_enabled": True})
+
+            if sub_op == "disable" and method == "POST":
+                pw = str(body.get("password") or "")
+                with self.db.read() as conn:
+                    row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user["id"],)).fetchone()
+                if not row or not verify_password(pw, row["password_hash"]):
+                    return err("Password verification failed", 403)
+                with self.db.write() as conn:
+                    conn.execute(
+                        "UPDATE users SET totp_enabled = 0, totp_secret = '', updated_at = ? WHERE id = ?",
+                        (utc_now(), user["id"]),
+                    )
+                log_activity(self.db, "account.2fa_disable", user_id=user["id"], ip_address=client_ip)
+                return ok({"totp_enabled": False})
+
+        if action == "sessions":
+            if len(parts) == 1 and method == "GET":
+                now = utc_now()
+                cur_hash = user.get("session_token_hash", "")
+                with self.db.read() as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT token_hash, user_agent, ip_address, expires_at, created_at
+                        FROM sessions WHERE user_id = ? AND expires_at > ?
+                        ORDER BY created_at DESC
+                        """,
+                        (user["id"], now),
+                    ).fetchall()
+                sessions = [
+                    {
+                        "id_prefix": r["token_hash"][:16],
+                        "user_agent": r["user_agent"] or "API / Browser",
+                        "ip_address": r["ip_address"] or "—",
+                        "expires_at": r["expires_at"],
+                        "created_at": r["created_at"],
+                        "is_current": r["token_hash"] == cur_hash,
+                    }
+                    for r in rows
+                ]
+                return ok({"sessions": sessions})
+            if len(parts) == 2 and method == "DELETE":
+                prefix = parts[1]
+                with self.db.write() as conn:
+                    cur = conn.execute(
+                        "DELETE FROM sessions WHERE user_id = ? AND token_hash LIKE ?",
+                        (user["id"], f"{prefix}%"),
+                    )
+                if cur.rowcount == 0:
+                    return err("Session not found", 404)
+                return ok({"revoked": True})
+
+        if action == "activity" and method == "GET":
+            with self.db.read() as conn:
+                logs = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT * FROM activity_logs WHERE user_id = ?
+                        ORDER BY created_at DESC LIMIT 40
+                        """,
+                        (user["id"],),
+                    ).fetchall()
+                ]
+            return ok({"activity": logs})
+
         return err("Not found", 404)
 
     # ------------------------------------------------------------------
@@ -505,7 +639,7 @@ class ApiRouter:
             for r in rows:
                 srv_dict = dict(r)
                 perms = (
-                    ["console", "power", "files", "startup", "domains", "subusers"]
+                    list(ALL_SERVER_PERMISSIONS)
                     if srv_dict["owner_id"] == user["id"] or user["role"] == "admin"
                     else ["console", "power", "files", "startup", "domains"]
                 )
@@ -696,6 +830,21 @@ class ApiRouter:
                     detail={"path": body.get("path", "")},
                     ip_address=client_ip,
                 )
+                return ok(res)
+
+            if len(parts) == 3 and parts[2] == "upload" and method == "POST":
+                try:
+                    res = call_node(srv, "POST", f"/api/servers/{srv['uuid']}/files/upload_b64", body, timeout=25.0)
+                except NodeClientError as exc:
+                    return err(str(exc), exc.status_code)
+                return ok(res)
+
+            if len(parts) == 3 and parts[2] == "download" and method == "GET":
+                rel_path = query.get("path", [""])[0]
+                try:
+                    res = call_node(srv, "POST", f"/api/servers/{srv['uuid']}/files/download_b64", {"path": rel_path}, timeout=25.0)
+                except NodeClientError as exc:
+                    return err(str(exc), exc.status_code)
                 return ok(res)
 
         if sub == "startup" and method == "PUT":
@@ -1129,6 +1278,8 @@ class ApiRouter:
                     )
                 if not bkp:
                     return err("Backup not found", 404)
+                if bkp.get("locked"):
+                    return err("Backup is locked. Unlock it before deleting.", 409)
                 try:
                     call_node(srv, "POST", f"/api/servers/{srv['uuid']}/backups/delete", {"backup_uuid": bkp["uuid"]})
                 except NodeClientError:
@@ -1136,6 +1287,251 @@ class ApiRouter:
                 with self.db.write() as conn:
                     conn.execute("DELETE FROM backups WHERE id = ?", (bid,))
                 return ok({"deleted": True})
+
+            if len(parts) == 4 and parts[2].isdigit() and parts[3] == "lock" and method == "POST":
+                bid = int(parts[2])
+                locked = 1 if body.get("locked", True) else 0
+                with self.db.write() as conn:
+                    cur = conn.execute(
+                        "UPDATE backups SET locked = ? WHERE id = ? AND server_id = ?",
+                        (locked, bid, srv["id"]),
+                    )
+                if cur.rowcount == 0:
+                    return err("Backup not found", 404)
+                return ok({"locked": bool(locked)})
+
+            if len(parts) == 4 and parts[2].isdigit() and parts[3] == "download" and method == "GET":
+                bid = int(parts[2])
+                with self.db.read() as conn:
+                    bkp = row_to_dict(
+                        conn.execute("SELECT * FROM backups WHERE id = ? AND server_id = ?", (bid, srv["id"])).fetchone()
+                    )
+                if not bkp:
+                    return err("Backup not found", 404)
+                try:
+                    res = call_node(srv, "POST", f"/api/servers/{srv['uuid']}/backups/download", {"backup_uuid": bkp["uuid"]}, timeout=30.0)
+                except NodeClientError as exc:
+                    return err(str(exc), exc.status_code)
+                return ok({"name": bkp["name"], "content_b64": res.get("content_b64", "")})
+
+        if sub == "databases":
+            if "databases" not in perms and "files" not in perms:
+                return err("Missing 'databases' permission", 403)
+            if len(parts) == 2 and method == "GET":
+                with self.db.read() as conn:
+                    dbs = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM server_databases WHERE server_id = ? ORDER BY id DESC",
+                            (srv["id"],),
+                        ).fetchall()
+                    ]
+                return ok({"databases": dbs})
+
+            if len(parts) == 2 and method == "POST":
+                db_name = str(body.get("name") or "").strip()
+                if not re.match(r"^[a-zA-Z0-9_-]{2,40}$", db_name):
+                    return err("Database name must be 2-40 chars (alphanumeric, _, -)", 400)
+                try:
+                    res = call_node(srv, "POST", f"/api/servers/{srv['uuid']}/databases/create", {"name": db_name})
+                except NodeClientError as exc:
+                    return err(str(exc), exc.status_code)
+                try:
+                    with self.db.write() as conn:
+                        cur = conn.execute(
+                            "INSERT INTO server_databases (server_id, name, db_type, created_at) VALUES (?, ?, 'sqlite', ?)",
+                            (srv["id"], db_name, utc_now()),
+                        )
+                        row = row_to_dict(conn.execute("SELECT * FROM server_databases WHERE id = ?", (cur.lastrowid,)).fetchone())
+                except sqlite3.IntegrityError:
+                    return err("Database with this name already exists on server", 409)
+                log_activity(self.db, "server.database.create", user_id=user["id"], server_id=srv["id"], detail={"name": db_name}, ip_address=client_ip)
+                return ok({"database": row, "node": res}, status=201)
+
+            if len(parts) >= 3 and parts[2].isdigit():
+                did = int(parts[2])
+                with self.db.read() as conn:
+                    sdb = row_to_dict(
+                        conn.execute("SELECT * FROM server_databases WHERE id = ? AND server_id = ?", (did, srv["id"])).fetchone()
+                    )
+                if not sdb:
+                    return err("Database not found", 404)
+                if len(parts) == 3 and method == "DELETE":
+                    try:
+                        call_node(srv, "POST", f"/api/servers/{srv['uuid']}/databases/delete", {"name": sdb["name"]})
+                    except NodeClientError:
+                        pass
+                    with self.db.write() as conn:
+                        conn.execute("DELETE FROM server_databases WHERE id = ?", (did,))
+                    return ok({"deleted": True})
+                if len(parts) == 4 and parts[3] == "inspect" and method == "POST":
+                    try:
+                        res = call_node(srv, "POST", f"/api/servers/{srv['uuid']}/databases/inspect", {"name": sdb["name"]})
+                    except NodeClientError as exc:
+                        return err(str(exc), exc.status_code)
+                    return ok(res)
+                if len(parts) == 4 and parts[3] == "query" and method == "POST":
+                    try:
+                        res = call_node(
+                            srv,
+                            "POST",
+                            f"/api/servers/{srv['uuid']}/databases/query",
+                            {"name": sdb["name"], "sql": str(body.get("sql") or "")},
+                        )
+                    except NodeClientError as exc:
+                        return err(str(exc), exc.status_code)
+                    return ok(res)
+
+        if sub == "settings" and method == "PUT":
+            if "settings" not in perms and "startup" not in perms:
+                return err("Missing 'settings' permission", 403)
+            new_name = str(body.get("name") or srv["name"]).strip()
+            new_desc = str(body.get("description") if "description" in body else srv["description"]).strip()
+            if not new_name:
+                return err("Server name cannot be empty", 400)
+            with self.db.write() as conn:
+                conn.execute(
+                    "UPDATE servers SET name = ?, description = ?, updated_at = ? WHERE id = ?",
+                    (new_name, new_desc, utc_now(), srv["id"]),
+                )
+            log_activity(self.db, "server.settings.update", user_id=user["id"], server_id=srv["id"], ip_address=client_ip)
+            updated_srv, _ = get_server_access(self.db, user, srv["id"])
+            return ok({"server": _fetch_server_bundle(self.db, updated_srv, perms)})
+
+        if sub == "modrinth":
+            if "files" not in perms:
+                return err("Missing 'files' permission", 403)
+            profile = detect_server_mc_profile(srv)
+            op = parts[2] if len(parts) >= 3 else ""
+
+            if op == "profile" and method == "GET":
+                installed: list[dict[str, Any]] = []
+                try:
+                    listed = call_node(
+                        srv,
+                        "POST",
+                        f"/api/servers/{srv['uuid']}/files/list",
+                        {"path": profile["target_dir"]},
+                    )
+                    installed = [
+                        e for e in (listed.get("entries") or [])
+                        if not e.get("is_dir") and str(e.get("name", "")).endswith(".jar")
+                    ]
+                except NodeClientError:
+                    installed = []
+                return ok(
+                    {
+                        "profile": profile,
+                        "mc_versions": list_mc_versions(),
+                        "installed": installed,
+                    }
+                )
+
+            if op == "search" and method == "GET":
+                q = query.get("q", [""])[0]
+                loader = query.get("loader", [profile["loader"]])[0]
+                mc_ver = query.get("version", [profile["mc_version"]])[0]
+                limit = int(query.get("limit", ["18"])[0])
+                offset = int(query.get("offset", ["0"])[0])
+                try:
+                    res = search_compatible_projects(q, loader, mc_ver, limit=limit, offset=offset)
+                except Exception as exc:
+                    return err(str(exc), 502)
+                return ok(res)
+
+            if op == "install" and method == "POST":
+                project_id = str(body.get("project_id") or "").strip()
+                if not project_id:
+                    return err("project_id is required", 400)
+                loader = str(body.get("loader") or profile["loader"]).strip().lower()
+                mc_ver = str(body.get("mc_version") or profile["mc_version"]).strip()
+                target_dir = "/mods" if loader == "fabric" else "/plugins"
+                try:
+                    ver_info = resolve_compatible_version(project_id, loader, mc_ver)
+                except Exception as exc:
+                    return err(str(exc), 404)
+                dest_path = f"{target_dir}/{ver_info['filename']}"
+                try:
+                    dl_res = call_node(
+                        srv,
+                        "POST",
+                        f"/api/servers/{srv['uuid']}/files/fetch_url",
+                        {"url": ver_info["url"], "path": dest_path},
+                        timeout=65.0,
+                    )
+                except NodeClientError as exc:
+                    return err(str(exc), exc.status_code)
+                log_activity(
+                    self.db,
+                    "server.modrinth.install",
+                    user_id=user["id"],
+                    server_id=srv["id"],
+                    detail={"project_id": project_id, "file": dest_path, "loader": loader, "mc_version": mc_ver},
+                    ip_address=client_ip,
+                )
+                return ok({"installed": ver_info, "path": dest_path, "node": dl_res})
+
+            if op == "install-server" and method == "POST":
+                loader = str(body.get("loader") or profile["loader"]).strip().lower()
+                mc_ver = str(body.get("mc_version") or profile["mc_version"]).strip() or "26.3"
+                accept_eula = bool(body.get("accept_eula", True))
+                try:
+                    jar_info = resolve_server_jar_url(loader, mc_ver)
+                except Exception as exc:
+                    return err(str(exc), 400)
+                dest_path = f"/{jar_info['filename']}"
+                try:
+                    dl_res = call_node(
+                        srv,
+                        "POST",
+                        f"/api/servers/{srv['uuid']}/files/fetch_url",
+                        {"url": jar_info["url"], "path": dest_path},
+                        timeout=90.0,
+                    )
+                    if accept_eula:
+                        call_node(
+                            srv,
+                            "POST",
+                            f"/api/servers/{srv['uuid']}/files/write",
+                            {"path": "/eula.txt", "content": "eula=true\n"},
+                        )
+                except NodeClientError as exc:
+                    return err(str(exc), exc.status_code)
+                # Keep server env in sync with chosen loader/version/jar
+                cur_env = json.loads(srv.get("env_json") or "{}")
+                cur_env["SERVER_LOADER"] = loader
+                cur_env["MINECRAFT_VERSION"] = mc_ver
+                cur_env["SERVER_JARFILE"] = jar_info["filename"]
+                with self.db.write() as conn:
+                    conn.execute(
+                        "UPDATE servers SET env_json = ?, updated_at = ? WHERE id = ?",
+                        (json.dumps(cur_env), utc_now(), srv["id"]),
+                    )
+                log_activity(
+                    self.db,
+                    "server.mc.install_jar",
+                    user_id=user["id"],
+                    server_id=srv["id"],
+                    detail={"loader": loader, "mc_version": mc_ver, "detail": jar_info["detail"]},
+                    ip_address=client_ip,
+                )
+                return ok({"jar": jar_info, "node": dl_res})
+
+        if sub == "java":
+            if len(parts) == 2 and method == "GET":
+                try:
+                    res = call_node(srv, "GET", "/api/java/status", timeout=6.0)
+                except NodeClientError as exc:
+                    return err(str(exc), exc.status_code)
+                return ok(res)
+            if len(parts) == 3 and parts[2] == "install" and method == "POST":
+                if "startup" not in perms and "admin" not in perms:
+                    return err("Missing permissions to install Java on node", 403)
+                try:
+                    res = call_node(srv, "POST", "/api/java/install", {}, timeout=185.0)
+                except NodeClientError as exc:
+                    return err(str(exc), exc.status_code)
+                return ok(res)
 
         if sub == "wipe" and method == "POST":
             if "files" not in perms or "power" not in perms:
@@ -1214,7 +1610,7 @@ class ApiRouter:
                 with self.db.read() as conn:
                     rows = conn.execute(
                         """
-                        SELECT u.id, u.username, u.email, u.role, u.suspended, u.created_at,
+                        SELECT u.id, u.username, u.email, u.role, u.suspended, u.totp_enabled, u.created_at,
                                (SELECT COUNT(*) FROM servers s WHERE s.owner_id = u.id) AS server_count
                         FROM users u ORDER BY u.id DESC
                         """
@@ -1223,6 +1619,7 @@ class ApiRouter:
                 for r in rows:
                     d = dict(r)
                     d["suspended"] = bool(d["suspended"])
+                    d["totp_enabled"] = bool(d["totp_enabled"])
                     users.append(d)
                 return ok({"users": users})
 
@@ -1319,6 +1716,17 @@ class ApiRouter:
                         ip_address=client_ip,
                     )
                     return ok({"deleted": True})
+
+            if len(parts) == 3 and parts[1].isdigit() and parts[2] == "disable-2fa" and method == "POST":
+                uid = int(parts[1])
+                with self.db.write() as conn:
+                    cur = conn.execute(
+                        "UPDATE users SET totp_enabled = 0, totp_secret = '', updated_at = ? WHERE id = ?",
+                        (utc_now(), uid),
+                    )
+                if cur.rowcount == 0:
+                    return err("User not found", 404)
+                return ok({"totp_enabled": False})
 
         # ---- Nodes & Node Linking ----
         if resource == "nodes":
@@ -1495,6 +1903,20 @@ class ApiRouter:
                         )
                     return ok({"reachable": True, "health": res})
 
+                if len(parts) >= 3 and parts[2] == "java":
+                    if len(parts) == 3 and method == "GET":
+                        try:
+                            res = call_node(node_row, "GET", "/api/java/status", timeout=6.0)
+                        except NodeClientError as exc:
+                            return err(str(exc), exc.status_code)
+                        return ok(res)
+                    if len(parts) == 4 and parts[3] == "install" and method == "POST":
+                        try:
+                            res = call_node(node_row, "POST", "/api/java/install", {}, timeout=185.0)
+                        except NodeClientError as exc:
+                            return err(str(exc), exc.status_code)
+                        return ok(res)
+
                 if len(parts) >= 3 and parts[2] == "allocations":
                     if len(parts) == 3 and method == "GET":
                         with self.db.read() as conn:
@@ -1603,6 +2025,34 @@ class ApiRouter:
                     return err("An egg with this name already exists", 409)
                 egg["env_schema"] = json.loads(egg.pop("env_schema_json") or "[]")
                 return ok({"egg": egg}, status=201)
+
+            if len(parts) == 2 and parts[1].isdigit() and method == "PUT":
+                eid = int(parts[1])
+                with self.db.read() as conn:
+                    existing = row_to_dict(conn.execute("SELECT * FROM eggs WHERE id = ?", (eid,)).fetchone())
+                if not existing:
+                    return err("Egg not found", 404)
+                name = str(body.get("name") or existing["name"]).strip()
+                category = str(body.get("category") or existing["category"]).strip()
+                desc = str(body.get("description") if "description" in body else existing["description"]).strip()
+                startup_cmd = str(body.get("startup_command") or existing["startup_command"]).strip()
+                stop_cmd = str(body.get("stop_command") or existing["stop_command"]).strip()
+                default_port = int(body.get("default_port") or existing["default_port"])
+                env_schema = body.get("env_schema") if "env_schema" in body else json.loads(existing["env_schema_json"] or "[]")
+                try:
+                    with self.db.write() as conn:
+                        conn.execute(
+                            """
+                            UPDATE eggs SET name=?, category=?, description=?, startup_command=?, stop_command=?, default_port=?, env_schema_json=?
+                            WHERE id=?
+                            """,
+                            (name, category, desc, startup_cmd, stop_cmd, default_port, json.dumps(env_schema), eid),
+                        )
+                        egg = dict(conn.execute("SELECT * FROM eggs WHERE id = ?", (eid,)).fetchone())
+                except sqlite3.IntegrityError:
+                    return err("An egg with this name already exists", 409)
+                egg["env_schema"] = json.loads(egg.pop("env_schema_json") or "[]")
+                return ok({"egg": egg})
 
             if len(parts) == 2 and parts[1].isdigit() and method == "DELETE":
                 eid = int(parts[1])
@@ -1806,6 +2256,34 @@ class ApiRouter:
                     d["configs"] = generate_domain_configs(d, d["node_fqdn"])
                 return ok({"base_domains": base_doms, "domains": doms})
 
+            if len(parts) == 2 and parts[1].isdigit() and method == "PUT":
+                eid = int(parts[1])
+                with self.db.read() as conn:
+                    existing = row_to_dict(conn.execute("SELECT * FROM eggs WHERE id = ?", (eid,)).fetchone())
+                if not existing:
+                    return err("Egg not found", 404)
+                name = str(body.get("name") or existing["name"]).strip()
+                category = str(body.get("category") or existing["category"]).strip()
+                desc = str(body.get("description") if "description" in body else existing["description"]).strip()
+                startup_cmd = str(body.get("startup_command") or existing["startup_command"]).strip()
+                stop_cmd = str(body.get("stop_command") or existing["stop_command"]).strip()
+                default_port = int(body.get("default_port") or existing["default_port"])
+                env_schema = body.get("env_schema") if "env_schema" in body else json.loads(existing["env_schema_json"] or "[]")
+                try:
+                    with self.db.write() as conn:
+                        conn.execute(
+                            """
+                            UPDATE eggs SET name=?, category=?, description=?, startup_command=?, stop_command=?, default_port=?, env_schema_json=?
+                            WHERE id=?
+                            """,
+                            (name, category, desc, startup_cmd, stop_cmd, default_port, json.dumps(env_schema), eid),
+                        )
+                        egg = dict(conn.execute("SELECT * FROM eggs WHERE id = ?", (eid,)).fetchone())
+                except sqlite3.IntegrityError:
+                    return err("An egg with this name already exists", 409)
+                egg["env_schema"] = json.loads(egg.pop("env_schema_json") or "[]")
+                return ok({"egg": egg})
+
             if len(parts) == 2 and parts[1].isdigit() and method == "DELETE":
                 with self.db.write() as conn:
                     cur = conn.execute("DELETE FROM domains WHERE id = ?", (int(parts[1]),))
@@ -1845,12 +2323,62 @@ class ApiRouter:
                 bd["enabled"] = bool(bd["enabled"])
                 return ok({"base_domain": bd}, status=201)
 
+            if len(parts) == 2 and parts[1].isdigit() and method == "PUT":
+                eid = int(parts[1])
+                with self.db.read() as conn:
+                    existing = row_to_dict(conn.execute("SELECT * FROM eggs WHERE id = ?", (eid,)).fetchone())
+                if not existing:
+                    return err("Egg not found", 404)
+                name = str(body.get("name") or existing["name"]).strip()
+                category = str(body.get("category") or existing["category"]).strip()
+                desc = str(body.get("description") if "description" in body else existing["description"]).strip()
+                startup_cmd = str(body.get("startup_command") or existing["startup_command"]).strip()
+                stop_cmd = str(body.get("stop_command") or existing["stop_command"]).strip()
+                default_port = int(body.get("default_port") or existing["default_port"])
+                env_schema = body.get("env_schema") if "env_schema" in body else json.loads(existing["env_schema_json"] or "[]")
+                try:
+                    with self.db.write() as conn:
+                        conn.execute(
+                            """
+                            UPDATE eggs SET name=?, category=?, description=?, startup_command=?, stop_command=?, default_port=?, env_schema_json=?
+                            WHERE id=?
+                            """,
+                            (name, category, desc, startup_cmd, stop_cmd, default_port, json.dumps(env_schema), eid),
+                        )
+                        egg = dict(conn.execute("SELECT * FROM eggs WHERE id = ?", (eid,)).fetchone())
+                except sqlite3.IntegrityError:
+                    return err("An egg with this name already exists", 409)
+                egg["env_schema"] = json.loads(egg.pop("env_schema_json") or "[]")
+                return ok({"egg": egg})
+
             if len(parts) == 2 and parts[1].isdigit() and method == "DELETE":
                 with self.db.write() as conn:
                     cur = conn.execute("DELETE FROM base_domains WHERE id = ?", (int(parts[1]),))
                 if cur.rowcount == 0:
                     return err("Base domain not found", 404)
                 return ok({"deleted": True})
+
+        if resource == "settings":
+            if method == "GET":
+                return ok({"settings": _get_panel_settings(self.db)})
+            if method == "PUT":
+                allowed = {
+                    "panel_name",
+                    "announcement_text",
+                    "announcement_type",
+                    "allow_registration",
+                    "default_theme",
+                    "maintenance_message",
+                }
+                with self.db.write() as conn:
+                    for k, v in body.items():
+                        if k in allowed:
+                            conn.execute(
+                                "INSERT OR REPLACE INTO panel_settings (key, value) VALUES (?, ?)",
+                                (k, str(v)),
+                            )
+                log_activity(self.db, "admin.settings.update", user_id=user["id"], ip_address=client_ip)
+                return ok({"settings": _get_panel_settings(self.db)})
 
         if resource == "activity" and method == "GET":
             with self.db.read() as conn:
@@ -1880,6 +2408,12 @@ class ApiRouter:
             "volumes_dir": "./volumes",
         }
         cli_cmd = (
+            f"python3 node_agent.py --link {base_url.rstrip('/')} "
+            f"--node-id {node_row['token_id']} "
+            f"--token {node_row['token_secret']} "
+            f"--port {node_row['daemon_port']}"
+        )
+        cli_cmd_win = (
             f"py node_agent.py --link {base_url.rstrip('/')} "
             f"--node-id {node_row['token_id']} "
             f"--token {node_row['token_secret']} "
@@ -1888,6 +2422,7 @@ class ApiRouter:
         return {
             "config_json": config,
             "cli_command": cli_cmd,
+            "cli_command_win": cli_cmd_win,
             "daemon_url": node_base_url(node_row),
         }
 

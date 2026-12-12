@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('admin', 'client')) DEFAULT 'client',
     suspended INTEGER NOT NULL DEFAULT 0,
+    totp_secret TEXT NOT NULL DEFAULT '',
+    totp_enabled INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -57,8 +59,15 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_agent TEXT NOT NULL DEFAULT '',
+    ip_address TEXT NOT NULL DEFAULT '',
     expires_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS panel_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS api_keys (
@@ -190,8 +199,18 @@ CREATE TABLE IF NOT EXISTS backups (
     uuid TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL,
     size_bytes INTEGER NOT NULL DEFAULT 0,
+    locked INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'completed',
     created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS server_databases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    db_type TEXT NOT NULL DEFAULT 'sqlite',
+    created_at INTEGER NOT NULL,
+    UNIQUE(server_id, name)
 );
 
 CREATE TABLE IF NOT EXISTS activity_logs (
@@ -276,10 +295,39 @@ class Database:
     def _init_schema(self) -> None:
         with self.write() as conn:
             conn.executescript(SCHEMA_SQL)
+            self._run_migrations(conn)
         self._seed_defaults()
+
+    def _run_migrations(self, conn: sqlite3.Connection) -> None:
+        """Safely migrate existing panel.db tables with new columns if missing."""
+        alters = [
+            ("users", "totp_secret", "TEXT NOT NULL DEFAULT ''"),
+            ("users", "totp_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("sessions", "user_agent", "TEXT NOT NULL DEFAULT ''"),
+            ("sessions", "ip_address", "TEXT NOT NULL DEFAULT ''"),
+            ("backups", "locked", "INTEGER NOT NULL DEFAULT 0"),
+            ("allocations", "is_primary", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        for table, col, col_def in alters:
+            existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if col not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
 
     def _seed_defaults(self) -> None:
         with self.write() as conn:
+            default_settings = {
+                "panel_name": "Rainy Clouds",
+                "announcement_text": "",
+                "announcement_type": "info",
+                "allow_registration": "1",
+                "default_theme": "cyan",
+                "maintenance_message": "",
+            }
+            for k, v in default_settings.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO panel_settings (key, value) VALUES (?, ?)",
+                    (k, v),
+                )
             user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
             now = utc_now()
             if user_count == 0:
@@ -358,7 +406,7 @@ class Database:
                     (
                         "Minecraft Paper",
                         "Game Server",
-                        "High-performance Minecraft Java server (PaperMC).",
+                        "High-performance Minecraft Java server (PaperMC) supporting Bukkit/Spigot/Paper plugins.",
                         "java -Xms128M -Xmx{{SERVER_MEMORY}}M -jar {{SERVER_JARFILE}} nogui",
                         "stop",
                         25565,
@@ -374,8 +422,48 @@ class Database:
                                 {
                                     "name": "Minecraft Version",
                                     "env_var": "MINECRAFT_VERSION",
-                                    "default_value": "1.21.4",
-                                    "description": "Target Minecraft version.",
+                                    "default_value": "26.3",
+                                    "description": "Target Minecraft version (default 26.3).",
+                                    "editable": True,
+                                },
+                                {
+                                    "name": "Loader",
+                                    "env_var": "SERVER_LOADER",
+                                    "default_value": "paper",
+                                    "description": "Plugin/Mod loader (paper).",
+                                    "editable": True,
+                                },
+                            ]
+                        ),
+                    ),
+                    (
+                        "Minecraft Fabric",
+                        "Game Server",
+                        "Lightweight modular Minecraft server (FabricMC) supporting Fabric mods.",
+                        "java -Xms128M -Xmx{{SERVER_MEMORY}}M -jar {{SERVER_JARFILE}} nogui",
+                        "stop",
+                        25565,
+                        json.dumps(
+                            [
+                                {
+                                    "name": "Server Jar",
+                                    "env_var": "SERVER_JARFILE",
+                                    "default_value": "fabric-server-launch.jar",
+                                    "description": "Name of the Fabric server launcher JAR file.",
+                                    "editable": True,
+                                },
+                                {
+                                    "name": "Minecraft Version",
+                                    "env_var": "MINECRAFT_VERSION",
+                                    "default_value": "26.3",
+                                    "description": "Target Minecraft version (default 26.3).",
+                                    "editable": True,
+                                },
+                                {
+                                    "name": "Loader",
+                                    "env_var": "SERVER_LOADER",
+                                    "default_value": "fabric",
+                                    "description": "Plugin/Mod loader (fabric).",
                                     "editable": True,
                                 },
                             ]
@@ -408,6 +496,53 @@ class Database:
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (name, cat, desc, start_cmd, stop_cmd, port, env_schema, now),
+                    )
+            else:
+                # Ensure Minecraft Fabric egg exists on upgraded databases & update Paper default MC version to 26.3
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO eggs (name, category, description, startup_command, stop_command, default_port, env_schema_json, created_at)
+                    VALUES (?, 'Game Server', ?, ?, 'stop', 25565, ?, ?)
+                    """,
+                    (
+                        "Minecraft Fabric",
+                        "Lightweight modular Minecraft server (FabricMC) supporting Fabric mods.",
+                        "java -Xms128M -Xmx{{SERVER_MEMORY}}M -jar {{SERVER_JARFILE}} nogui",
+                        json.dumps(
+                            [
+                                {
+                                    "name": "Server Jar",
+                                    "env_var": "SERVER_JARFILE",
+                                    "default_value": "fabric-server-launch.jar",
+                                    "description": "Name of the Fabric server launcher JAR file.",
+                                    "editable": True,
+                                },
+                                {
+                                    "name": "Minecraft Version",
+                                    "env_var": "MINECRAFT_VERSION",
+                                    "default_value": "26.3",
+                                    "description": "Target Minecraft version (default 26.3).",
+                                    "editable": True,
+                                },
+                                {
+                                    "name": "Loader",
+                                    "env_var": "SERVER_LOADER",
+                                    "default_value": "fabric",
+                                    "description": "Plugin/Mod loader (fabric).",
+                                    "editable": True,
+                                },
+                            ]
+                        ),
+                        now,
+                    ),
+                )
+                paper_row = conn.execute(
+                    "SELECT id, env_schema_json FROM eggs WHERE name = 'Minecraft Paper'"
+                ).fetchone()
+                if paper_row and "1.21.4" in (paper_row["env_schema_json"] or ""):
+                    conn.execute(
+                        "UPDATE eggs SET env_schema_json = ? WHERE id = ?",
+                        (paper_row["env_schema_json"].replace("1.21.4", "26.3"), paper_row["id"]),
                     )
 
             node_count = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]

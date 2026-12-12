@@ -66,6 +66,45 @@ export function fmtDuration(sec) {
   return `${r}s`;
 }
 
+export function fmtCount(n) {
+  const num = Number(n || 0);
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
+  if (num >= 1_000) return `${(num / 1_000).toFixed(1)}K`;
+  return String(num);
+}
+
+export function renderAnsiHtml(rawText) {
+  const escaped = esc(rawText || "");
+  const ansiRe = /\u001b\[([0-9;]+)m/g;
+  let out = "";
+  let lastIdx = 0;
+  let openSpan = false;
+  let match;
+  while ((match = ansiRe.exec(escaped)) !== null) {
+    out += escaped.slice(lastIdx, match.index);
+    if (openSpan) {
+      out += "</span>";
+      openSpan = false;
+    }
+    const codes = match[1].split(";").map(Number);
+    if (!codes.includes(0)) {
+      const classes = [];
+      for (const c of codes) {
+        if (c === 1) classes.push("ansi-bold");
+        else if ((c >= 31 && c <= 36) || c === 90) classes.push(`ansi-${c}`);
+      }
+      if (classes.length) {
+        out += `<span class="${classes.join(" ")}">`;
+        openSpan = true;
+      }
+    }
+    lastIdx = ansiRe.lastIndex;
+  }
+  out += escaped.slice(lastIdx);
+  if (openSpan) out += "</span>";
+  return out;
+}
+
 export function toast(message, type = "ok") {
   const box = document.getElementById("toast-container");
   if (!box) return;

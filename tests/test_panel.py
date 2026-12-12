@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import socket
@@ -12,11 +13,14 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest.mock import patch
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
+from app import modrinth
+from app.auth import totp_code
 from app.db import Database
 from app.node_client import ConsoleHub
 from node_agent import NodeAgent, NodeHTTPServer
@@ -510,6 +514,214 @@ class PteroLiteIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(st, 200)
         self.assertEqual(cfg["node"]["id"], nid)
+
+    def test_nebula_features_2fa_files_dbs_eggs_and_modrinth_filter(self) -> None:
+        # 1. Public panel meta & admin settings
+        st, meta = http_json(f"{self.panel_url}/api/panel/meta", "GET")
+        self.assertEqual(st, 200)
+        self.assertEqual(meta["panel_name"], "Rainy Clouds")
+
+        st, adm_login = http_json(
+            f"{self.panel_url}/api/auth/login",
+            "POST",
+            {"identifier": "admin@pterolite.local", "password": "admin123"},
+        )
+        self.assertEqual(st, 200)
+        admin_tok = adm_login["token"]
+
+        # Update announcement banner
+        st, upd_set = http_json(
+            f"{self.panel_url}/api/admin/settings",
+            "PUT",
+            {"announcement_text": "Cluster upgrade active", "announcement_type": "info"},
+            token=admin_tok,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(upd_set["settings"]["announcement_text"], "Cluster upgrade active")
+
+        # 2. Check Paper & Fabric eggs default to MC 26.3
+        st, eggs_res = http_json(f"{self.panel_url}/api/admin/eggs", "GET", token=admin_tok)
+        self.assertEqual(st, 200)
+        paper_egg = next(e for e in eggs_res["eggs"] if e["name"] == "Minecraft Paper")
+        fabric_egg = next(e for e in eggs_res["eggs"] if e["name"] == "Minecraft Fabric")
+        paper_mc = next(v for v in paper_egg["env_schema"] if v["env_var"] == "MINECRAFT_VERSION")
+        fabric_mc = next(v for v in fabric_egg["env_schema"] if v["env_var"] == "MINECRAFT_VERSION")
+        self.assertEqual(paper_mc["default_value"], "26.3")
+        self.assertEqual(fabric_mc["default_value"], "26.3")
+
+        # 3. 2FA TOTP Setup -> Enable -> Login Challenge -> Verify -> Disable
+        st, reg = http_json(
+            f"{self.panel_url}/api/auth/register",
+            "POST",
+            {"username": "tfa_user", "email": "tfa@example.com", "password": "password123"},
+        )
+        self.assertEqual(st, 201)
+        user_tok = reg["token"]
+
+        st, setup_res = http_json(f"{self.panel_url}/api/account/2fa/setup", "POST", token=user_tok)
+        self.assertEqual(st, 200)
+        secret = setup_res["secret"]
+        code = totp_code(secret)
+
+        st, en_res = http_json(
+            f"{self.panel_url}/api/account/2fa/enable",
+            "POST",
+            {"code": code},
+            token=user_tok,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(en_res["totp_enabled"])
+
+        # Login without totp_code prompts requires_2fa
+        st, chall = http_json(
+            f"{self.panel_url}/api/auth/login",
+            "POST",
+            {"identifier": "tfa_user", "password": "password123"},
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(chall.get("requires_2fa"))
+
+        # Login with valid totp_code succeeds
+        st, verified_login = http_json(
+            f"{self.panel_url}/api/auth/login",
+            "POST",
+            {"identifier": "tfa_user", "password": "password123", "totp_code": totp_code(secret)},
+        )
+        self.assertEqual(st, 200)
+        self.assertIn("token", verified_login)
+
+        # 4. Link NodeAgent & test binary file upload/download, compress/extract, DBs & Java status
+        st, node_res = http_json(
+            f"{self.panel_url}/api/admin/nodes",
+            "POST",
+            {"name": "MC-Node-1", "fqdn": "127.0.0.1", "daemon_port": self.node_port},
+            token=admin_tok,
+        )
+        self.assertEqual(st, 201)
+        nid = node_res["node"]["id"]
+        self._start_node_agent(node_res["node"]["token_id"], node_res["node"]["token_secret"])
+
+        st, java_res = http_json(f"{self.panel_url}/api/admin/nodes/{nid}/java", "GET", token=admin_tok)
+        self.assertEqual(st, 200)
+        self.assertIn("java", java_res)
+
+        st, alloc_res = http_json(
+            f"{self.panel_url}/api/admin/nodes/{nid}/allocations",
+            "POST",
+            {"ip": "127.0.0.1", "ports": str(_free_port())},
+            token=admin_tok,
+        )
+        self.assertEqual(st, 201)
+
+        st, srv_res = http_json(
+            f"{self.panel_url}/api/admin/servers",
+            "POST",
+            {
+                "name": "Paper 26.3 Server",
+                "owner_id": reg["user"]["id"],
+                "node_id": nid,
+                "egg_id": paper_egg["id"],
+            },
+            token=admin_tok,
+        )
+        self.assertEqual(st, 201)
+        srv_id = srv_res["server"]["id"]
+
+        # Binary file upload & download + compress + extract
+        payload_b64 = base64.b64encode(b"RAINY_BINARY_DATA").decode("ascii")
+        st, _ = http_json(
+            f"{self.panel_url}/api/servers/{srv_id}/files/upload",
+            "POST",
+            {"path": "/config/test.bin", "content_b64": payload_b64},
+            token=user_tok,
+        )
+        self.assertEqual(st, 200)
+        st, dl_res = http_json(
+            f"{self.panel_url}/api/servers/{srv_id}/files/download?path=/config/test.bin",
+            "GET",
+            token=user_tok,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(base64.b64decode(dl_res["content_b64"]), b"RAINY_BINARY_DATA")
+
+        st, comp = http_json(
+            f"{self.panel_url}/api/servers/{srv_id}/files/action",
+            "POST",
+            {"action": "compress", "paths": ["/config"], "archive_path": "/cfg.zip"},
+            token=user_tok,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(comp["compressed"])
+
+        # Server SQLite Database create + query
+        st, db_res = http_json(
+            f"{self.panel_url}/api/servers/{srv_id}/databases",
+            "POST",
+            {"name": "players_db"},
+            token=user_tok,
+        )
+        self.assertEqual(st, 201)
+        did = db_res["database"]["id"]
+        st, _ = http_json(
+            f"{self.panel_url}/api/servers/{srv_id}/databases/{did}/query",
+            "POST",
+            {"sql": "CREATE TABLE players (id INTEGER PRIMARY KEY, name TEXT)"},
+            token=user_tok,
+        )
+        self.assertEqual(st, 200)
+        st, _ = http_json(
+            f"{self.panel_url}/api/servers/{srv_id}/databases/{did}/query",
+            "POST",
+            {"sql": "INSERT INTO players (name) VALUES ('Steve')"},
+            token=user_tok,
+        )
+        self.assertEqual(st, 200)
+        st, q_res = http_json(
+            f"{self.panel_url}/api/servers/{srv_id}/databases/{did}/query",
+            "POST",
+            {"sql": "SELECT name FROM players"},
+            token=user_tok,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(q_res["rows"], [["Steve"]])
+
+        # 5. Modrinth compatibility filter excludes incompatible loaders/versions
+        fake_search_resp = {
+            "total_hits": 2,
+            "hits": [
+                {
+                    "project_id": "compat1",
+                    "slug": "luckperms",
+                    "title": "LuckPerms",
+                    "description": "Permissions plugin",
+                    "author": "Luck",
+                    "categories": ["paper", "spigot"],
+                    "project_type": "plugin",
+                    "versions": ["26.3", "1.21.4"],
+                    "downloads": 500000,
+                },
+                {
+                    "project_id": "incompat1",
+                    "slug": "forge-only-mod",
+                    "title": "Forge Only Mod",
+                    "description": "Not for Paper",
+                    "author": "Dev",
+                    "categories": ["forge"],
+                    "project_type": "mod",
+                    "versions": ["1.20.1"],
+                    "downloads": 1000,
+                },
+            ],
+        }
+        with patch.object(modrinth, "_http_get_json", return_value=fake_search_resp):
+            st, mr_res = http_json(
+                f"{self.panel_url}/api/servers/{srv_id}/modrinth/search?q=perm&loader=paper&version=26.3",
+                "GET",
+                token=user_tok,
+            )
+        self.assertEqual(st, 200)
+        self.assertEqual(len(mr_res["hits"]), 1)
+        self.assertEqual(mr_res["hits"][0]["project_id"], "compat1")
 
 
 if __name__ == "__main__":

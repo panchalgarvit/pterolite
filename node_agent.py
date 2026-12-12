@@ -8,7 +8,9 @@ manages isolated server processes and file volumes.
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
+import glob
 import hmac
 import json
 import os
@@ -17,10 +19,12 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -131,6 +135,96 @@ class CpuSampler:
         return None
 
 
+def _detect_java() -> dict[str, Any]:
+    """Locate a working Java runtime and parse its version."""
+    candidates: list[str] = []
+    which_java = shutil.which("java")
+    if which_java:
+        candidates.append(which_java)
+
+    if os.name == "nt":
+        for pat in (
+            r"C:\Program Files\Java\*\bin\java.exe",
+            r"C:\Program Files\Eclipse Adoptium\*\bin\java.exe",
+            r"C:\Program Files\Microsoft\*\bin\java.exe",
+            r"C:\Program Files\Zulu\*\bin\java.exe",
+        ):
+            candidates.extend(sorted(glob.glob(pat), reverse=True))
+    else:
+        for pat in (
+            "/usr/lib/jvm/*/bin/java",
+            "/usr/lib/jvm/default-java/bin/java",
+            "/opt/java/*/bin/java",
+        ):
+            candidates.extend(sorted(glob.glob(pat), reverse=True))
+
+    seen: set[str] = set()
+    for cand in candidates:
+        real = os.path.realpath(cand)
+        if real in seen or not os.path.isfile(real):
+            continue
+        seen.add(real)
+        try:
+            proc = subprocess.run(
+                [real, "-version"],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+            )
+            if proc.returncode == 0:
+                out = (proc.stderr or proc.stdout or "").strip().splitlines()
+                ver_line = out[0] if out else "Java detected"
+                return {"installed": True, "path": real, "version": ver_line}
+        except Exception:
+            continue
+    return {"installed": False, "path": "", "version": ""}
+
+
+def _install_java() -> tuple[bool, str]:
+    """Install OpenJDK headless on Linux nodes (apt/dnf/apk)."""
+    existing = _detect_java()
+    if existing["installed"]:
+        return True, f"Java is already installed: {existing['version']} ({existing['path']})"
+
+    if os.name == "nt":
+        return (
+            False,
+            "Automatic Java installation is supported on Linux nodes. On Windows, install Temurin 21 via: winget install EclipseAdoptium.Temurin.21.JRE",
+        )
+
+    env = dict(os.environ)
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+
+    if shutil.which("apt-get"):
+        cmds = [
+            ["apt-get", "update", "-y"],
+            ["apt-get", "install", "-y", "openjdk-21-jre-headless"],
+        ]
+        fallback = ["apt-get", "install", "-y", "openjdk-17-jre-headless"]
+        try:
+            logs: list[str] = []
+            for c in cmds:
+                r = subprocess.run(c, env=env, capture_output=True, text=True, timeout=180.0)
+                logs.append(r.stdout[-600:] + "\n" + r.stderr[-400:])
+                if r.returncode != 0 and "openjdk-21" in " ".join(c):
+                    r2 = subprocess.run(fallback, env=env, capture_output=True, text=True, timeout=180.0)
+                    logs.append(r2.stdout[-600:] + "\n" + r2.stderr[-400:])
+            after = _detect_java()
+            return after["installed"], "\n".join(logs).strip()
+        except Exception as exc:
+            return False, f"apt-get install failed: {exc}"
+
+    if shutil.which("dnf"):
+        r = subprocess.run(["dnf", "install", "-y", "java-21-openjdk-headless"], capture_output=True, text=True, timeout=180.0)
+        return _detect_java()["installed"], (r.stdout + r.stderr)[-1000:]
+
+    if shutil.which("apk"):
+        r = subprocess.run(["apk", "add", "--no-cache", "openjdk21-jre-headless"], capture_output=True, text=True, timeout=120.0)
+        return _detect_java()["installed"], (r.stdout + r.stderr)[-1000:]
+
+    return False, "No supported package manager (apt-get, dnf, apk) found to install Java."
+
+
 # ----------------------------------------------------------------------
 # Managed Server Process Instance
 # ----------------------------------------------------------------------
@@ -145,6 +239,7 @@ class ManagedServer:
         self.started_at: int | None = None
         self.stop_command: str = "__SIGINT__"
         self.config: dict[str, Any] = {}
+        self._last_cpu_sample: tuple[float, float] | None = None
         os.makedirs(self.volume_dir, exist_ok=True)
 
     def start(self, server_cfg: dict[str, Any]) -> str:
@@ -173,6 +268,16 @@ class ManagedServer:
             if os.name == "nt":
                 # Strip outer quotes if shlex preserved them on Windows
                 args = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] == '"' else a for a in args]
+
+            if args and os.path.basename(args[0]).lower() in ("java", "java.exe"):
+                java_info = _detect_java()
+                if not java_info["installed"]:
+                    raise RuntimeError(
+                        "Java is not installed on this node. Use 'Fix / Install Java' in the panel first."
+                    )
+                java_bin = os.path.dirname(java_info["path"])
+                child_env["PATH"] = java_bin + os.pathsep + child_env["PATH"]
+                args[0] = java_info["path"]
 
             self.status = "starting"
             self.started_at = utc_now()
@@ -321,14 +426,64 @@ class ManagedServer:
                 self.started_at = None
             uptime = (utc_now() - self.started_at) if (alive and self.started_at) else 0
             mem_mb = _get_proc_memory_mb(self.proc.pid) if (alive and self.proc) else 0.0
+            cpu_pct = 0.0
+            if alive and self.proc:
+                now_t = time.monotonic()
+                proc_t = _get_proc_cpu_seconds(self.proc.pid)
+                if proc_t is not None and self._last_cpu_sample is not None:
+                    prev_t, prev_proc_t = self._last_cpu_sample
+                    dt = now_t - prev_t
+                    if dt > 0.05:
+                        cpu_pct = round(max(0.0, min(100.0 * (os.cpu_count() or 1), ((proc_t - prev_proc_t) / dt) * 100.0)), 1)
+                if proc_t is not None:
+                    self._last_cpu_sample = (now_t, proc_t)
+            else:
+                self._last_cpu_sample = None
             return {
                 "status": self.status,
                 "stats": {
                     "pid": self.proc.pid if alive and self.proc else None,
                     "uptime_seconds": uptime,
                     "memory_mb": mem_mb,
+                    "cpu_percent": cpu_pct,
                 },
             }
+
+
+def _get_proc_cpu_seconds(pid: int) -> float | None:
+    """Return total user+kernel CPU seconds used by PID."""
+    if os.name == "nt":
+        try:
+            class FILETIME(ctypes.Structure):
+                _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+            h = ctypes.windll.kernel32.OpenProcess(0x0400, False, pid)
+            if h:
+                try:
+                    c, e, k, u = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+                    if ctypes.windll.kernel32.GetProcessTimes(
+                        h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(k), ctypes.byref(u)
+                    ):
+                        ks = ((k.dwHighDateTime << 32) | k.dwLowDateTime) / 10_000_000.0
+                        us = ((u.dwHighDateTime << 32) | u.dwLowDateTime) / 10_000_000.0
+                        return ks + us
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(h)
+        except Exception:
+            pass
+    else:
+        try:
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
+                raw = f.read()
+            rparen = raw.rfind(")")
+            fields = raw[rparen + 2 :].split()
+            utime = int(fields[11])
+            stime = int(fields[12])
+            ticks = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+            return (utime + stime) / float(ticks)
+        except Exception:
+            pass
+    return None
 
 
 def _get_proc_memory_mb(pid: int) -> float:
@@ -456,6 +611,7 @@ class NodeAgent:
             "os": f"{platform.system()} {platform.release()}",
             "hostname": socket.gethostname(),
             "python": platform.python_version(),
+            "java": _detect_java(),
         }
 
     def send_heartbeat(self) -> None:
@@ -571,6 +727,16 @@ class NodeRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/health" and method == "GET":
             self._send_json(200, {"ok": True, "telemetry": self.server.agent.collect_telemetry()})
+            return
+
+        if path == "/api/java/status" and method == "GET":
+            self._send_json(200, {"ok": True, "java": _detect_java()})
+            return
+
+        if path == "/api/java/install" and method == "POST":
+            ok_flag, output = _install_java()
+            status_code = 200 if ok_flag else 500
+            self._send_json(status_code, {"ok": ok_flag, "output": output, "java": _detect_java()})
             return
 
         # /api/servers/<uuid>/...
@@ -700,7 +866,117 @@ class NodeRequestHandler(BaseHTTPRequestHandler):
                             os.rename(target, new_target)
                             self._send_json(200, {"renamed": True})
                             return
+                        if act == "copy":
+                            new_rel = str(body.get("new_path") or "")
+                            new_target = _resolve_safe_path(srv.volume_dir, new_rel)
+                            os.makedirs(os.path.dirname(new_target), exist_ok=True)
+                            if os.path.isdir(target):
+                                shutil.copytree(target, new_target, dirs_exist_ok=True)
+                            else:
+                                shutil.copy2(target, new_target)
+                            self._send_json(200, {"copied": True})
+                            return
+                        if act == "bulk_delete":
+                            paths_list = body.get("paths") or []
+                            deleted_cnt = 0
+                            for rp in paths_list:
+                                t = _resolve_safe_path(srv.volume_dir, str(rp))
+                                if os.path.realpath(t) == os.path.realpath(srv.volume_dir):
+                                    continue
+                                if os.path.isdir(t):
+                                    shutil.rmtree(t)
+                                    deleted_cnt += 1
+                                elif os.path.exists(t):
+                                    os.remove(t)
+                                    deleted_cnt += 1
+                            self._send_json(200, {"deleted": deleted_cnt})
+                            return
+                        if act == "compress":
+                            paths_list = body.get("paths") or [rel]
+                            dest_rel = str(body.get("archive_path") or f"/archive-{utc_now()}.zip")
+                            dest_zip = _resolve_safe_path(srv.volume_dir, dest_rel)
+                            os.makedirs(os.path.dirname(dest_zip), exist_ok=True)
+                            with zipfile.ZipFile(dest_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+                                for rp in paths_list:
+                                    t = _resolve_safe_path(srv.volume_dir, str(rp))
+                                    if os.path.isdir(t):
+                                        for r, _, files in os.walk(t):
+                                            for fn in files:
+                                                fp = os.path.join(r, fn)
+                                                if os.path.realpath(fp) == os.path.realpath(dest_zip):
+                                                    continue
+                                                zf.write(fp, os.path.relpath(fp, srv.volume_dir))
+                                    elif os.path.isfile(t):
+                                        zf.write(t, os.path.relpath(t, srv.volume_dir))
+                            self._send_json(200, {"compressed": True, "archive_path": dest_rel})
+                            return
+                        if act == "extract":
+                            dest_rel = str(body.get("dest_path") or "/")
+                            dest_dir = _resolve_safe_path(srv.volume_dir, dest_rel)
+                            os.makedirs(dest_dir, exist_ok=True)
+                            with zipfile.ZipFile(target, "r") as zf:
+                                for member in zf.infolist():
+                                    out_p = _resolve_safe_path(dest_dir, member.filename)
+                                    if member.is_dir():
+                                        os.makedirs(out_p, exist_ok=True)
+                                    else:
+                                        os.makedirs(os.path.dirname(out_p), exist_ok=True)
+                                        with zf.open(member) as src, open(out_p, "wb") as dst:
+                                            shutil.copyfileobj(src, dst)
+                            self._send_json(200, {"extracted": True})
+                            return
                         self._send_json(400, {"error": "Unknown file action"})
+                        return
+                    if op == "upload_b64":
+                        rel = str(body.get("path") or "")
+                        b64 = str(body.get("content_b64") or "")
+                        target = _resolve_safe_path(srv.volume_dir, rel)
+                        os.makedirs(os.path.dirname(target), exist_ok=True)
+                        with open(target, "wb") as f:
+                            f.write(base64.b64decode(b64))
+                        self._send_json(200, {"uploaded": True, "path": rel})
+                        return
+                    if op == "download_b64":
+                        rel = str(body.get("path") or "")
+                        target = _resolve_safe_path(srv.volume_dir, rel)
+                        if not os.path.isfile(target):
+                            self._send_json(404, {"error": "File not found"})
+                            return
+                        if os.path.getsize(target) > 10 * 1024 * 1024:
+                            self._send_json(413, {"error": "File > 10 MB"})
+                            return
+                        with open(target, "rb") as f:
+                            raw_b64 = base64.b64encode(f.read()).decode("ascii")
+                        self._send_json(200, {"path": rel, "content_b64": raw_b64})
+                        return
+                    if op == "fetch_url":
+                        url = str(body.get("url") or "").strip()
+                        rel = str(body.get("path") or "").strip()
+                        parsed = urllib.parse.urlparse(url)
+                        allowed_hosts = {
+                            "cdn.modrinth.com",
+                            "api.modrinth.com",
+                            "api.papermc.io",
+                            "fill-data.papermc.io",
+                            "meta.fabricmc.net",
+                            "maven.fabricmc.net",
+                            "github.com",
+                            "objects.githubusercontent.com",
+                        }
+                        if parsed.scheme != "https" or (parsed.hostname or "").lower() not in allowed_hosts:
+                            self._send_json(400, {"error": f"URL host '{parsed.hostname}' is not in the trusted download allowlist."})
+                            return
+                        target = _resolve_safe_path(srv.volume_dir, rel)
+                        os.makedirs(os.path.dirname(target), exist_ok=True)
+                        req = urllib.request.Request(
+                            url,
+                            headers={"User-Agent": "RainyCloudsNodeAgent/2.0"},
+                        )
+                        with urllib.request.urlopen(req, timeout=60.0) as resp:
+                            data = resp.read()
+                        with open(target, "wb") as f:
+                            f.write(data)
+                        self._send_json(200, {"downloaded": True, "path": rel, "size_bytes": len(data)})
                         return
                 except PermissionError as exc:
                     self._send_json(403, {"error": str(exc)})
@@ -753,11 +1029,74 @@ class NodeRequestHandler(BaseHTTPRequestHandler):
                             os.remove(zip_path)
                         self._send_json(200, {"deleted": True})
                         return
+                    if op == "download":
+                        if not os.path.isfile(zip_path):
+                            self._send_json(404, {"error": "Backup archive not found"})
+                            return
+                        with open(zip_path, "rb") as f:
+                            raw_b64 = base64.b64encode(f.read()).decode("ascii")
+                        self._send_json(200, {"content_b64": raw_b64})
+                        return
                 except PermissionError as exc:
                     self._send_json(403, {"error": str(exc)})
                     return
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
+                    return
+
+            if action == "databases" and len(parts) == 5 and method == "POST":
+                op = parts[4]
+                db_name = str(body.get("name") or "").strip()
+                if not db_name or not all(c.isalnum() or c in "_-" for c in db_name):
+                    self._send_json(400, {"error": "Database name must be alphanumeric/underscore/hyphen"})
+                    return
+                db_dir = os.path.join(self.server.agent.volumes_dir, "_databases", srv_uuid)
+                os.makedirs(db_dir, exist_ok=True)
+                db_file = os.path.join(db_dir, f"{db_name}.db")
+                try:
+                    if op == "create":
+                        conn = sqlite3.connect(db_file)
+                        conn.close()
+                        self._send_json(200, {"created": True, "path": db_file})
+                        return
+                    if op == "delete":
+                        if os.path.isfile(db_file):
+                            os.remove(db_file)
+                        self._send_json(200, {"deleted": True})
+                        return
+                    if op == "inspect":
+                        conn = sqlite3.connect(db_file)
+                        tables = [
+                            r[0]
+                            for r in conn.execute(
+                                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+                            ).fetchall()
+                        ]
+                        conn.close()
+                        size_bytes = os.path.getsize(db_file) if os.path.isfile(db_file) else 0
+                        self._send_json(200, {"tables": tables, "size_bytes": size_bytes, "path": db_file})
+                        return
+                    if op == "query":
+                        sql = str(body.get("sql") or "").strip()
+                        if not sql:
+                            self._send_json(400, {"error": "SQL query cannot be empty"})
+                            return
+                        conn = sqlite3.connect(db_file)
+                        conn.row_factory = sqlite3.Row
+                        try:
+                            cur = conn.execute(sql)
+                            if cur.description:
+                                cols = [d[0] for d in cur.description]
+                                rows = [list(r) for r in cur.fetchmany(200)]
+                                self._send_json(200, {"columns": cols, "rows": rows, "rowcount": len(rows)})
+                            else:
+                                conn.commit()
+                                self._send_json(200, {"columns": [], "rows": [], "rowcount": cur.rowcount})
+                        finally:
+                            conn.close()
+                        return
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
                     return
 
             if action == "wipe" and method == "POST":

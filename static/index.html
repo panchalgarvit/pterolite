@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="cyan" data-motion="normal">
+<html lang="en" data-theme="cyan" data-motion="normal" data-dock="rail">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -8,6 +8,7 @@
 </head>
 <body>
   <div class="nebula-backdrop" aria-hidden="true">
+    <div class="nebula-wallpaper" id="nebula-wallpaper"></div>
     <div class="nebula-orb orb-1"></div>
     <div class="nebula-orb orb-2"></div>
     <div class="nebula-orb orb-3"></div>
@@ -22,7 +23,7 @@
   <div id="app">
     <div class="boot-screen">
       <div class="rc-logo-lg">
-        <svg viewBox="0 0 64 64" width="56" height="56" class="cloud-svg">
+        <svg viewBox="0 0 64 64" width="60" height="60" class="cloud-svg">
           <defs>
             <linearGradient id="rcGrad" x1="0%" y1="0%" x2="100%" y2="100%">
               <stop offset="0%" stop-color="var(--accent)" />
@@ -36,7 +37,7 @@
         </svg>
       </div>
       <div class="boot-title">Rainy Clouds</div>
-      <div class="boot-sub">Initializing Nebula Control Interface...</div>
+      <div class="boot-sub">Loading Nebula Control Environment...</div>
     </div>
   </div>
   <script type="module" src="/js/app.js"></script>
