@@ -848,6 +848,19 @@ class PteroLiteIntegrationTest(unittest.TestCase):
             self.assertTrue(any(c[0] == "PUT" and c[2]["name"] == "_minecraft._tcp.bedwars.rainyclouds.sryze.cc" and c[2]["data"]["target"] == "play.rainyclouds.sryze.cc" for c in cf_calls))
             self.assertNotIn("198.51.100.77", json.dumps(upd))
 
+        # Verify `_sync_mc_server_properties` forces server-port to match allocation & clears 127.0.0.1 bind
+        from node_agent import _sync_mc_server_properties
+
+        with tempfile.TemporaryDirectory() as mc_dir:
+            props = os.path.join(mc_dir, "server.properties")
+            with open(props, "w", encoding="utf-8") as f:
+                f.write("server-ip=127.0.0.1\nserver-port=25565\nmotd=Test\n")
+            _sync_mc_server_properties(mc_dir, "3000")
+            txt = open(props, encoding="utf-8").read()
+            self.assertIn("server-port=3000", txt)
+            self.assertIn("server-ip=\n", txt)
+            self.assertIn("motd=Test", txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

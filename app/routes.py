@@ -2377,9 +2377,17 @@ class ApiRouter:
                         if alloc["server_id"] is not None:
                             return err("Selected allocation is already in use", 409)
                     else:
+                        pref_port = int(egg.get("default_port") or 0)
                         alloc = conn.execute(
-                            "SELECT id FROM allocations WHERE node_id = ? AND server_id IS NULL ORDER BY port ASC LIMIT 1",
-                            (int(node_id),),
+                            """
+                            SELECT id FROM allocations
+                            WHERE node_id = ? AND server_id IS NULL
+                            ORDER BY
+                                CASE WHEN port = ? THEN 0 WHEN ? >= 25565 AND port >= 25565 THEN 1 ELSE 2 END,
+                                port ASC
+                            LIMIT 1
+                            """,
+                            (int(node_id), pref_port, pref_port),
                         ).fetchone()
 
                 startup_cmd = str(body.get("startup_command") or egg["startup_command"]).strip()

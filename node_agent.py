@@ -288,6 +288,40 @@ def _install_java(volumes_dir: str = "./volumes", target_major: int = 25) -> tup
     return False, f"Extracted Java {target_major} but verification failed ({after})."
 
 
+def _sync_mc_server_properties(volume_dir: str, port_str: str) -> None:
+    """Ensure Minecraft `server.properties` binds `0.0.0.0` on its assigned `SERVER_PORT`."""
+    try:
+        port = int(str(port_str).strip())
+    except ValueError:
+        return
+    if port < 1 or port > 65535:
+        return
+    props_path = os.path.join(volume_dir, "server.properties")
+    lines: list[str] = []
+    if os.path.isfile(props_path):
+        with open(props_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    out: list[str] = []
+    saw_port = False
+    saw_ip = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("server-port="):
+            out.append(f"server-port={port}")
+            saw_port = True
+        elif stripped.startswith("server-ip="):
+            out.append("server-ip=")
+            saw_ip = True
+        else:
+            out.append(line)
+    if not saw_ip:
+        out.append("server-ip=")
+    if not saw_port:
+        out.append(f"server-port={port}")
+    with open(props_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(out) + "\n")
+
+
 # ----------------------------------------------------------------------
 # Managed Server Process Instance
 # ----------------------------------------------------------------------
@@ -341,6 +375,8 @@ class ManagedServer:
                 java_bin = os.path.dirname(java_info["path"])
                 child_env["PATH"] = java_bin + os.pathsep + child_env["PATH"]
                 args[0] = java_info["path"]
+                if child_env.get("SERVER_PORT"):
+                    _sync_mc_server_properties(self.volume_dir, child_env["SERVER_PORT"])
 
             self.status = "starting"
             self.started_at = utc_now()
