@@ -193,28 +193,20 @@ def resolve_server_jar_url(loader: str, mc_version: str) -> dict[str, str]:
 
     if clean_loader == "paper":
         try:
-            ver_data = _http_get_json(f"https://api.papermc.io/v2/projects/paper/versions/{urllib.parse.quote(ver)}")
+            build_info = _http_get_json(
+                f"https://fill.papermc.io/v3/projects/paper/versions/{urllib.parse.quote(ver)}/builds/latest"
+            )
         except RuntimeError as exc:
-            proj = _http_get_json("https://api.papermc.io/v2/projects/paper")
-            avail = proj.get("versions", [])[-6:]
             raise RuntimeError(
-                f"PaperMC has no build for Minecraft '{ver}' yet (latest available: {', '.join(avail)}). "
-                f"Change Minecraft Version in Startup or upload your custom server.jar."
+                f"PaperMC Fill v3 has no build for Minecraft '{ver}' ({exc}). "
+                f"Change Minecraft Version or upload your custom server.jar."
             ) from exc
-        builds = ver_data.get("builds") or []
-        if not builds:
-            raise RuntimeError(f"No PaperMC builds found for {ver}")
-        latest_build = builds[-1]
-        build_info = _http_get_json(
-            f"https://api.papermc.io/v2/projects/paper/versions/{urllib.parse.quote(ver)}/builds/{latest_build}"
-        )
-        dl = build_info.get("downloads", {}).get("application", {})
-        fname = dl.get("name") or f"paper-{ver}-{latest_build}.jar"
-        url = (
-            f"https://api.papermc.io/v2/projects/paper/versions/{urllib.parse.quote(ver)}"
-            f"/builds/{latest_build}/downloads/{urllib.parse.quote(fname)}"
-        )
-        return {"url": url, "filename": "server.jar", "detail": f"Paper {ver} build #{latest_build}"}
+        build_id = build_info.get("id")
+        dl = build_info.get("downloads", {}).get("server:default", {})
+        url = dl.get("url")
+        if not url:
+            raise RuntimeError(f"No PaperMC server download URL found for {ver}")
+        return {"url": url, "filename": "server.jar", "detail": f"Paper {ver} build #{build_id}"}
 
     # Fabric server launcher JAR
     loaders = _http_get_json(f"https://meta.fabricmc.net/v2/versions/loader/{urllib.parse.quote(ver)}")

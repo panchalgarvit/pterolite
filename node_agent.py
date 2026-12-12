@@ -957,6 +957,7 @@ class NodeRequestHandler(BaseHTTPRequestHandler):
                             "cdn.modrinth.com",
                             "api.modrinth.com",
                             "api.papermc.io",
+                            "fill.papermc.io",
                             "fill-data.papermc.io",
                             "meta.fabricmc.net",
                             "maven.fabricmc.net",
