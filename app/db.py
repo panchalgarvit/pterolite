@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -12,6 +13,37 @@ import time
 import uuid
 from contextlib import contextmanager
 from typing import Any, Iterator
+
+SUBDOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
+
+
+def slugify_subdomain(name: str, fallback: str = "server") -> str:
+    """Convert a server name into a valid lowercase DNS subdomain label (1-32 chars)."""
+    raw = re.sub(r"[^a-z0-9-]+", "-", (name or "").strip().lower())
+    raw = re.sub(r"-{2,}", "-", raw).strip("-")[:32].strip("-")
+    if not raw:
+        fb = re.sub(r"[^a-z0-9-]+", "-", (fallback or "server").strip().lower()).strip("-")
+        return fb[:32].strip("-") or "server"
+    return raw
+
+
+def allocate_unique_subdomain(
+    conn: sqlite3.Connection, desired: str, exclude_server_id: int | None = None
+) -> str:
+    """Return a unique subdomain label for `servers.subdomain`."""
+    base = slugify_subdomain(desired, fallback=f"srv-{exclude_server_id or 1}")
+    candidate = base
+    suffix = 2
+    while True:
+        row = conn.execute(
+            "SELECT id FROM servers WHERE LOWER(subdomain) = LOWER(?) AND (? IS NULL OR id != ?)",
+            (candidate, exclude_server_id, exclude_server_id),
+        ).fetchone()
+        if not row:
+            return candidate
+        tail = f"-{suffix}"
+        candidate = f"{base[: max(1, 32 - len(tail))].rstrip('-')}{tail}"
+        suffix += 1
 
 
 def utc_now() -> int:
@@ -307,11 +339,24 @@ class Database:
             ("sessions", "ip_address", "TEXT NOT NULL DEFAULT ''"),
             ("backups", "locked", "INTEGER NOT NULL DEFAULT 0"),
             ("allocations", "is_primary", "INTEGER NOT NULL DEFAULT 0"),
+            ("servers", "subdomain", "TEXT NOT NULL DEFAULT ''"),
+            ("servers", "cf_srv_record_id", "TEXT NOT NULL DEFAULT ''"),
         ]
         for table, col, col_def in alters:
             existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if col not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
+
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_servers_subdomain "
+            "ON servers(LOWER(subdomain)) WHERE subdomain != ''"
+        )
+        missing_subs = conn.execute(
+            "SELECT id, name FROM servers WHERE subdomain = '' ORDER BY id ASC"
+        ).fetchall()
+        for srv_row in missing_subs:
+            sub = allocate_unique_subdomain(conn, srv_row["name"], exclude_server_id=srv_row["id"])
+            conn.execute("UPDATE servers SET subdomain = ? WHERE id = ?", (sub, srv_row["id"]))
 
     def _seed_defaults(self) -> None:
         with self.write() as conn:
@@ -327,6 +372,11 @@ class Database:
                 "nebula_wallpaper_url": "",
                 "nebula_wallpaper_dim": "0.45",
                 "maintenance_message": "",
+                "public_domain": "rainyclouds.sryze.cc",
+                "public_srv_target": "",
+                "mask_node_ip": "1",
+                "cf_api_token": "",
+                "cf_zone_id": "",
             }
             for k, v in default_settings.items():
                 conn.execute(
@@ -640,9 +690,9 @@ class Database:
                 conn.execute(
                     """
                     INSERT INTO base_domains (domain, target_ip, record_type, srv_service, enabled, created_at)
-                    VALUES (?, ?, 'A', '_minecraft._tcp', 1, ?)
+                    VALUES (?, ?, 'SRV', '_minecraft._tcp', 1, ?)
                     """,
-                    ("play.pterolite.local", "127.0.0.1", now),
+                    ("rainyclouds.sryze.cc", "", now),
                 )
 
 

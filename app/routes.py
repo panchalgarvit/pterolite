@@ -25,14 +25,23 @@ from app.auth import (
     verify_totp,
 )
 from app.db import (
+    SUBDOMAIN_LABEL_RE,
     Database,
+    allocate_unique_subdomain,
     hash_password,
     log_activity,
     row_to_dict,
     utc_now,
     verify_password,
 )
-from app.dns_utils import generate_domain_configs, is_valid_domain, verify_domain_dns
+from app.dns_utils import (
+    delete_cloudflare_srv,
+    generate_domain_configs,
+    is_valid_domain,
+    resolve_srv_target,
+    sync_cloudflare_srv,
+    verify_domain_dns,
+)
 from app.modrinth import (
     detect_server_mc_profile,
     list_mc_versions,
@@ -138,7 +147,74 @@ def _render_startup_command(template: str, env: dict[str, str]) -> str:
     return re.sub(r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}", _repl, template).strip()
 
 
-def _fetch_server_bundle(db: Database, srv: dict[str, Any], permissions: list[str]) -> dict[str, Any]:
+def _server_public_hostname(
+    srv: dict[str, Any], settings: dict[str, str], domains: list[dict[str, Any]] | None = None
+) -> str:
+    pub_domain = (settings.get("public_domain") or "").strip().lower().rstrip(".")
+    sub = (srv.get("subdomain") or "").strip().lower()
+    if pub_domain and sub:
+        return f"{sub}.{pub_domain}"
+    if domains:
+        return domains[0]["domain_name"]
+    if pub_domain and srv.get("id"):
+        return f"srv-{srv['id']}.{pub_domain}"
+    return str(srv.get("node_fqdn") or "localhost")
+
+
+def _sync_server_dns(db: Database, server_id: int) -> dict[str, Any]:
+    """Sync allocation alias and Cloudflare `_minecraft._tcp` SRV record for a server."""
+    settings = _get_panel_settings(db)
+    with db.read() as conn:
+        srv = row_to_dict(
+            conn.execute(
+                """
+                SELECT s.*, n.fqdn AS node_fqdn
+                FROM servers s
+                JOIN nodes n ON n.id = s.node_id
+                WHERE s.id = ?
+                """,
+                (server_id,),
+            ).fetchone()
+        )
+        alloc = row_to_dict(
+            conn.execute(
+                "SELECT id, port FROM allocations WHERE server_id = ? ORDER BY id ASC LIMIT 1",
+                (server_id,),
+            ).fetchone()
+        )
+    if not srv:
+        return {"configured": False, "synced": False, "detail": "Server not found"}
+
+    sub = (srv.get("subdomain") or "").strip().lower()
+    pub_domain = (settings.get("public_domain") or "").strip().lower().rstrip(".")
+    if alloc and sub and pub_domain:
+        with db.write() as conn:
+            conn.execute(
+                "UPDATE allocations SET alias = ? WHERE id = ?",
+                (f"{sub}.{pub_domain}", alloc["id"]),
+            )
+
+    port = int(alloc["port"]) if alloc else None
+    cf_res = sync_cloudflare_srv(
+        settings,
+        sub,
+        port,
+        existing_record_id=srv.get("cf_srv_record_id") or "",
+        node_fqdn=srv.get("node_fqdn") or "",
+    )
+    if cf_res.get("synced") and cf_res.get("record_id"):
+        with db.write() as conn:
+            conn.execute(
+                "UPDATE servers SET cf_srv_record_id = ? WHERE id = ?",
+                (cf_res["record_id"], server_id),
+            )
+    return cf_res
+
+
+def _fetch_server_bundle(
+    db: Database, srv: dict[str, Any], permissions: list[str], is_admin: bool = False
+) -> dict[str, Any]:
+    settings = _get_panel_settings(db)
     with db.read() as conn:
         allocs = [
             dict(r)
@@ -154,6 +230,31 @@ def _fetch_server_bundle(db: Database, srv: dict[str, Any], permissions: list[st
                 (srv["id"],),
             ).fetchall()
         ]
+
+    pub_domain = (settings.get("public_domain") or "").strip().lower().rstrip(".")
+    mask_ip = settings.get("mask_node_ip", "1") == "1"
+    public_host = _server_public_hostname(srv, settings, domains)
+    port = allocs[0]["port"] if allocs else None
+    cf_configured = bool((settings.get("cf_api_token") or "").strip() and (settings.get("cf_zone_id") or "").strip())
+    srv_active = bool(srv.get("cf_srv_record_id")) or (cf_configured and bool(srv.get("subdomain")) and bool(pub_domain))
+
+    if public_host:
+        if srv_active or port in (None, 25565):
+            display_address = public_host
+        else:
+            display_address = f"{public_host}:{port}"
+    else:
+        display_address = f"{srv.get('node_fqdn')}:{port}" if port else str(srv.get("node_fqdn") or "")
+
+    direct_address = f"{public_host}:{port}" if (public_host and port) else display_address
+
+    if mask_ip and not is_admin:
+        for a in allocs:
+            a["ip"] = public_host
+        visible_node_fqdn = public_host
+    else:
+        visible_node_fqdn = srv.get("node_fqdn")
+
     primary_alloc = allocs[0] if allocs else None
     env_map = _resolve_server_env(srv, primary_alloc)
     try:
@@ -166,11 +267,15 @@ def _fetch_server_bundle(db: Database, srv: dict[str, Any], permissions: list[st
         egg_schema = []
 
     enriched_domains = []
+    config_target = public_host if (mask_ip and not is_admin) else str(srv.get("node_fqdn") or public_host)
+    raw_fqdn = str(srv.get("node_fqdn") or "")
     for d in domains:
         d_copy = dict(d)
         d_copy["verified"] = bool(d["verified"])
         d_copy["ssl_enabled"] = bool(d["ssl_enabled"])
-        d_copy["configs"] = generate_domain_configs(d, srv["node_fqdn"])
+        if mask_ip and not is_admin and raw_fqdn and raw_fqdn in str(d_copy.get("dns_detail") or ""):
+            d_copy["dns_detail"] = str(d_copy["dns_detail"]).replace(raw_fqdn, public_host)
+        d_copy["configs"] = generate_domain_configs(d, config_target)
         enriched_domains.append(d_copy)
 
     return {
@@ -178,12 +283,18 @@ def _fetch_server_bundle(db: Database, srv: dict[str, Any], permissions: list[st
         "uuid": srv["uuid"],
         "name": srv["name"],
         "description": srv["description"],
+        "subdomain": srv.get("subdomain") or "",
+        "public_domain": pub_domain,
+        "public_hostname": public_host,
+        "display_address": display_address,
+        "direct_address": direct_address,
+        "srv_synced": bool(srv.get("cf_srv_record_id")),
         "owner_id": srv["owner_id"],
         "owner_username": srv.get("owner_username"),
         "owner_email": srv.get("owner_email"),
         "node_id": srv["node_id"],
         "node_name": srv.get("node_name"),
-        "node_fqdn": srv.get("node_fqdn"),
+        "node_fqdn": visible_node_fqdn,
         "node_status": srv.get("node_status"),
         "egg_id": srv["egg_id"],
         "egg_name": srv.get("egg_name"),
@@ -275,6 +386,9 @@ class ApiRouter:
                     "nebula_wallpaper_url": s.get("nebula_wallpaper_url", ""),
                     "nebula_wallpaper_dim": float(s.get("nebula_wallpaper_dim", "0.45") or 0.45),
                     "maintenance_message": s.get("maintenance_message", ""),
+                    "public_domain": s.get("public_domain", "rainyclouds.sryze.cc"),
+                    "mask_node_ip": s.get("mask_node_ip", "1") == "1",
+                    "cf_srv_configured": bool((s.get("cf_api_token") or "").strip() and (s.get("cf_zone_id") or "").strip()),
                 }
             )
 
@@ -640,15 +754,16 @@ class ApiRouter:
                         (user["id"], user["id"], user["id"]),
                     ).fetchall()
 
+            is_adm = user["role"] == "admin"
             servers = []
             for r in rows:
                 srv_dict = dict(r)
                 perms = (
                     list(ALL_SERVER_PERMISSIONS)
-                    if srv_dict["owner_id"] == user["id"] or user["role"] == "admin"
+                    if srv_dict["owner_id"] == user["id"] or is_adm
                     else ["console", "power", "files", "startup", "domains"]
                 )
-                servers.append(_fetch_server_bundle(self.db, srv_dict, perms))
+                servers.append(_fetch_server_bundle(self.db, srv_dict, perms, is_admin=is_adm))
             return ok({"servers": servers})
 
         if parts == ["bulk-power"] and method == "POST":
@@ -696,7 +811,7 @@ class ApiRouter:
             return err("Server not found or access denied", 404)
 
         if len(parts) == 1 and method == "GET":
-            return ok({"server": _fetch_server_bundle(self.db, srv, perms)})
+            return ok({"server": _fetch_server_bundle(self.db, srv, perms, is_admin=(user["role"] == "admin"))})
 
         if srv["suspended"] and user["role"] != "admin":
             return err("Server is suspended by an administrator", 403)
@@ -962,11 +1077,16 @@ class ApiRouter:
                 ip_address=client_ip,
             )
             updated_srv, _ = get_server_access(self.db, user, srv["id"])
-            return ok({"server": _fetch_server_bundle(self.db, updated_srv, perms)})
+            return ok({"server": _fetch_server_bundle(self.db, updated_srv, perms, is_admin=(user["role"] == "admin"))})
 
         if sub == "domains":
             if "domains" not in perms:
                 return err("Missing 'domains' permission", 403)
+            settings = _get_panel_settings(self.db)
+            is_adm = user["role"] == "admin"
+            mask_client = (settings.get("mask_node_ip", "1") == "1") and not is_adm
+            public_host = _server_public_hostname(srv, settings)
+
             if len(parts) == 2 and method == "GET":
                 with self.db.read() as conn:
                     doms = [
@@ -982,10 +1102,17 @@ class ApiRouter:
                             "SELECT * FROM base_domains WHERE enabled = 1 ORDER BY domain ASC"
                         ).fetchall()
                     ]
+                if mask_client:
+                    for b in base_doms:
+                        b["target_ip"] = ""
+                cfg_target = public_host if mask_client else srv["node_fqdn"]
+                raw_fqdn = str(srv.get("node_fqdn") or "")
                 for d in doms:
                     d["verified"] = bool(d["verified"])
                     d["ssl_enabled"] = bool(d["ssl_enabled"])
-                    d["configs"] = generate_domain_configs(d, srv["node_fqdn"])
+                    if mask_client and raw_fqdn and raw_fqdn in str(d.get("dns_detail") or ""):
+                        d["dns_detail"] = str(d["dns_detail"]).replace(raw_fqdn, public_host)
+                    d["configs"] = generate_domain_configs(d, cfg_target)
                 return ok({"domains": doms, "base_domains": base_doms})
 
             if len(parts) == 2 and method == "POST":
@@ -1067,7 +1194,9 @@ class ApiRouter:
 
                 dom["verified"] = bool(dom["verified"])
                 dom["ssl_enabled"] = bool(dom["ssl_enabled"])
-                dom["configs"] = generate_domain_configs(dom, srv["node_fqdn"])
+                if mask_client and str(srv.get("node_fqdn") or "") in str(dom.get("dns_detail") or ""):
+                    dom["dns_detail"] = str(dom["dns_detail"]).replace(srv["node_fqdn"], public_host)
+                dom["configs"] = generate_domain_configs(dom, public_host if mask_client else srv["node_fqdn"])
                 log_activity(
                     self.db,
                     "server.domain.link",
@@ -1112,7 +1241,12 @@ class ApiRouter:
                     )
                     updated = row_to_dict(conn.execute("SELECT * FROM domains WHERE id = ?", (dom_id,)).fetchone())
                 updated["verified"] = bool(updated["verified"])
-                updated["configs"] = generate_domain_configs(updated, srv["node_fqdn"])
+                if mask_client and str(srv.get("node_fqdn") or "") in str(updated.get("dns_detail") or ""):
+                    updated["dns_detail"] = str(updated["dns_detail"]).replace(srv["node_fqdn"], public_host)
+                if mask_client and str(srv.get("node_fqdn") or "") in str(dns_res.get("dns_detail") or ""):
+                    dns_res["dns_detail"] = str(dns_res["dns_detail"]).replace(srv["node_fqdn"], public_host)
+                    dns_res["resolved_ips"] = []
+                updated["configs"] = generate_domain_configs(updated, public_host if mask_client else srv["node_fqdn"])
                 return ok({"domain": updated, "dns": dns_res})
 
             if len(parts) == 3 and parts[2].isdigit() and method == "DELETE":
@@ -1480,14 +1614,50 @@ class ApiRouter:
             new_desc = str(body.get("description") if "description" in body else srv["description"]).strip()
             if not new_name:
                 return err("Server name cannot be empty", 400)
-            with self.db.write() as conn:
-                conn.execute(
-                    "UPDATE servers SET name = ?, description = ?, updated_at = ? WHERE id = ?",
-                    (new_name, new_desc, utc_now(), srv["id"]),
-                )
-            log_activity(self.db, "server.settings.update", user_id=user["id"], server_id=srv["id"], ip_address=client_ip)
+
+            settings = _get_panel_settings(self.db)
+            pub_domain = (settings.get("public_domain") or "").strip().lower().rstrip(".")
+            new_sub = srv.get("subdomain") or ""
+            if "subdomain" in body:
+                raw_sub = str(body.get("subdomain") or "").strip().lower().rstrip(".")
+                if pub_domain and raw_sub.endswith(f".{pub_domain}"):
+                    raw_sub = raw_sub[: -(len(pub_domain) + 1)].strip(".")
+                if not raw_sub or not SUBDOMAIN_LABEL_RE.match(raw_sub):
+                    return err("Subdomain must be 1-32 lowercase letters, numbers, or hyphens", 400)
+                new_sub = raw_sub
+
+            try:
+                with self.db.write() as conn:
+                    if new_sub:
+                        dup = conn.execute(
+                            "SELECT id FROM servers WHERE LOWER(subdomain) = LOWER(?) AND id != ?",
+                            (new_sub, srv["id"]),
+                        ).fetchone()
+                        if dup:
+                            return err(f"Address '{new_sub}.{pub_domain or 'domain'}' is already taken", 409)
+                    conn.execute(
+                        "UPDATE servers SET name = ?, description = ?, subdomain = ?, updated_at = ? WHERE id = ?",
+                        (new_name, new_desc, new_sub, utc_now(), srv["id"]),
+                    )
+            except sqlite3.IntegrityError:
+                return err("That subdomain is already in use", 409)
+
+            dns_sync = _sync_server_dns(self.db, srv["id"])
+            log_activity(
+                self.db,
+                "server.settings.update",
+                user_id=user["id"],
+                server_id=srv["id"],
+                detail={"name": new_name, "subdomain": new_sub},
+                ip_address=client_ip,
+            )
             updated_srv, _ = get_server_access(self.db, user, srv["id"])
-            return ok({"server": _fetch_server_bundle(self.db, updated_srv, perms)})
+            return ok(
+                {
+                    "server": _fetch_server_bundle(self.db, updated_srv, perms, is_admin=(user["role"] == "admin")),
+                    "dns_sync": dns_sync,
+                }
+            )
 
         if sub == "modrinth":
             if "files" not in perms:
@@ -2174,7 +2344,7 @@ class ApiRouter:
                         ORDER BY s.id DESC
                         """
                     ).fetchall()
-                servers = [_fetch_server_bundle(self.db, dict(r), ["admin"]) for r in rows]
+                servers = [_fetch_server_bundle(self.db, dict(r), ["admin"], is_admin=True) for r in rows]
                 return ok({"servers": servers})
 
             if len(parts) == 1 and method == "POST":
@@ -2223,19 +2393,28 @@ class ApiRouter:
 
                 srv_uuid = str(uuid.uuid4())
                 now = utc_now()
+                raw_sub = str(body.get("subdomain") or "").strip().lower().rstrip(".")
+                settings = _get_panel_settings(self.db)
+                pub_domain = (settings.get("public_domain") or "").strip().lower().rstrip(".")
+                if pub_domain and raw_sub.endswith(f".{pub_domain}"):
+                    raw_sub = raw_sub[: -(len(pub_domain) + 1)].strip(".")
+                if raw_sub and not SUBDOMAIN_LABEL_RE.match(raw_sub):
+                    return err("Subdomain must be 1-32 lowercase letters, numbers, or hyphens", 400)
+
                 with self.db.write() as conn:
+                    chosen_sub = allocate_unique_subdomain(conn, raw_sub or name)
                     cur = conn.execute(
                         """
                         INSERT INTO servers (
                             uuid, name, description, owner_id, node_id, egg_id,
                             memory_mb, disk_mb, cpu_limit, startup_command, env_json,
-                            status, suspended, created_at, updated_at
+                            subdomain, status, suspended, created_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'offline', 0, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'offline', 0, ?, ?)
                         """,
                         (
                             srv_uuid, name, desc, int(owner_id), int(node_id), int(egg_id),
-                            memory_mb, disk_mb, cpu_limit, startup_cmd, json.dumps(default_env), now, now,
+                            memory_mb, disk_mb, cpu_limit, startup_cmd, json.dumps(default_env), chosen_sub, now, now,
                         ),
                     )
                     srv_id = cur.lastrowid
@@ -2245,6 +2424,7 @@ class ApiRouter:
                             (srv_id, alloc["id"]),
                         )
 
+                dns_sync = _sync_server_dns(self.db, srv_id)
                 created_srv, _ = get_server_access(self.db, user, srv_id)
                 log_activity(
                     self.db,
@@ -2252,10 +2432,16 @@ class ApiRouter:
                     user_id=user["id"],
                     server_id=srv_id,
                     node_id=int(node_id),
-                    detail={"name": name, "owner_id": int(owner_id)},
+                    detail={"name": name, "owner_id": int(owner_id), "subdomain": chosen_sub},
                     ip_address=client_ip,
                 )
-                return ok({"server": _fetch_server_bundle(self.db, created_srv, ["admin"])}, status=201)
+                return ok(
+                    {
+                        "server": _fetch_server_bundle(self.db, created_srv, ["admin"], is_admin=True),
+                        "dns_sync": dns_sync,
+                    },
+                    status=201,
+                )
 
             if len(parts) >= 2 and parts[1].isdigit():
                 sid = int(parts[1])
@@ -2281,7 +2467,7 @@ class ApiRouter:
                             (name, desc, owner_id, memory_mb, disk_mb, cpu_limit, suspended, utc_now(), sid),
                         )
                     updated_srv, _ = get_server_access(self.db, user, sid)
-                    return ok({"server": _fetch_server_bundle(self.db, updated_srv, ["admin"])})
+                    return ok({"server": _fetch_server_bundle(self.db, updated_srv, ["admin"], is_admin=True)})
 
                 if len(parts) == 3 and parts[2] == "suspend" and method == "POST":
                     susp = 1 if body.get("suspended", True) else 0
@@ -2300,6 +2486,8 @@ class ApiRouter:
                     return ok({"suspended": bool(susp)})
 
                 if len(parts) == 2 and method == "DELETE":
+                    settings = _get_panel_settings(self.db)
+                    delete_cloudflare_srv(settings, srv.get("cf_srv_record_id") or "")
                     # Best-effort stop/cleanup on node before deleting
                     try:
                         call_node(srv, "DELETE", f"/api/servers/{srv['uuid']}", timeout=4.0)
@@ -2421,9 +2609,41 @@ class ApiRouter:
                     return err("Base domain not found", 404)
                 return ok({"deleted": True})
 
+        if resource == "cloudflare" and len(parts) == 2 and parts[1] == "sync-all" and method == "POST":
+            settings = _get_panel_settings(self.db)
+            if not (settings.get("cf_api_token") or "").strip() or not (settings.get("cf_zone_id") or "").strip():
+                return err("Configure Cloudflare API Token and Zone ID in Panel Settings first", 400)
+            with self.db.read() as conn:
+                rows = conn.execute("SELECT id, name, subdomain FROM servers ORDER BY id ASC").fetchall()
+            results = []
+            synced_count = 0
+            for r in rows:
+                if not (r["subdomain"] or "").strip():
+                    with self.db.write() as conn:
+                        sub = allocate_unique_subdomain(conn, r["name"], exclude_server_id=r["id"])
+                        conn.execute("UPDATE servers SET subdomain = ? WHERE id = ?", (sub, r["id"]))
+                sync_res = _sync_server_dns(self.db, r["id"])
+                if sync_res.get("synced"):
+                    synced_count += 1
+                results.append({"server_id": r["id"], "name": r["name"], **sync_res})
+            log_activity(
+                self.db,
+                "admin.cloudflare.sync",
+                user_id=user["id"],
+                detail={"synced": synced_count, "total": len(rows)},
+                ip_address=client_ip,
+            )
+            return ok({"synced": synced_count, "total": len(rows), "results": results})
+
         if resource == "settings":
+            def _safe_admin_settings() -> dict[str, Any]:
+                st = _get_panel_settings(self.db)
+                st["cf_api_token_set"] = bool((st.get("cf_api_token") or "").strip())
+                st["cf_api_token"] = ""
+                return st
+
             if method == "GET":
-                return ok({"settings": _get_panel_settings(self.db)})
+                return ok({"settings": _safe_admin_settings()})
             if method == "PUT":
                 allowed = {
                     "panel_name",
@@ -2437,16 +2657,30 @@ class ApiRouter:
                     "nebula_wallpaper_url",
                     "nebula_wallpaper_dim",
                     "maintenance_message",
+                    "public_domain",
+                    "public_srv_target",
+                    "mask_node_ip",
+                    "cf_zone_id",
                 }
                 with self.db.write() as conn:
                     for k, v in body.items():
                         if k in allowed:
+                            val = str(v).strip() if k in ("public_domain", "public_srv_target", "cf_zone_id") else str(v)
+                            if k == "public_domain":
+                                val = val.lower().rstrip(".")
                             conn.execute(
                                 "INSERT OR REPLACE INTO panel_settings (key, value) VALUES (?, ?)",
-                                (k, str(v)),
+                                (k, val),
                             )
+                    if body.get("clear_cf_token"):
+                        conn.execute("INSERT OR REPLACE INTO panel_settings (key, value) VALUES ('cf_api_token', '')")
+                    elif str(body.get("cf_api_token") or "").strip():
+                        conn.execute(
+                            "INSERT OR REPLACE INTO panel_settings (key, value) VALUES ('cf_api_token', ?)",
+                            (str(body.get("cf_api_token")).strip(),),
+                        )
                 log_activity(self.db, "admin.settings.update", user_id=user["id"], ip_address=client_ip)
-                return ok({"settings": _get_panel_settings(self.db)})
+                return ok({"settings": _safe_admin_settings()})
 
         if resource == "activity" and method == "GET":
             with self.db.read() as conn:

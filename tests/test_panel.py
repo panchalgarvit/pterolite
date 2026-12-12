@@ -19,7 +19,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from app import modrinth
+from app import dns_utils, modrinth
 from app.auth import totp_code
 from app.db import Database
 from app.node_client import ConsoleHub
@@ -747,6 +747,106 @@ class PteroLiteIntegrationTest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(len(mr_res["hits"]), 1)
         self.assertEqual(mr_res["hits"][0]["project_id"], "compat1")
+
+    def test_ip_masking_editable_subdomain_and_cloudflare_srv_sync(self) -> None:
+        _, admin_login = http_json(
+            f"{self.panel_url}/api/auth/login",
+            "POST",
+            {"identifier": "admin", "password": os.environ.get("PANEL_ADMIN_PASSWORD", "admin123")},
+        )
+        admin_tok = admin_login["token"]
+
+        _, client_login = http_json(
+            f"{self.panel_url}/api/auth/login",
+            "POST",
+            {"identifier": "client", "password": os.environ.get("PANEL_CLIENT_PASSWORD", "client123")},
+        )
+        client_tok = client_login["token"]
+
+        # Configure a public node with a distinct VPS IP so we can prove clients never see it
+        st, node_res = http_json(
+            f"{self.panel_url}/api/admin/nodes",
+            "POST",
+            {"name": "EU-Secret-Node", "fqdn": "198.51.100.77", "daemon_port": 8089},
+            token=admin_tok,
+        )
+        self.assertEqual(st, 201)
+        node_id = node_res["node"]["id"]
+        http_json(
+            f"{self.panel_url}/api/admin/nodes/{node_id}/allocations",
+            "POST",
+            {"ip": "198.51.100.77", "ports": "25580-25581"},
+            token=admin_tok,
+        )
+
+        # Configure Cloudflare SRV settings + target host (secret token hidden on GET)
+        cf_calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_cf(token: str, method: str, path: str, body: dict | None = None) -> dict:
+            cf_calls.append((method, path, body))
+            if method == "GET":
+                return {"success": True, "result": []}
+            return {"success": True, "result": {"id": f"cf-rec-{len(cf_calls)}"}}
+
+        with patch.object(dns_utils, "_cf_request", side_effect=fake_cf):
+            st, set_res = http_json(
+                f"{self.panel_url}/api/admin/settings",
+                "PUT",
+                {
+                    "public_domain": "rainyclouds.sryze.cc",
+                    "public_srv_target": "play.rainyclouds.sryze.cc",
+                    "mask_node_ip": "1",
+                    "cf_zone_id": "zone_123",
+                    "cf_api_token": "cf_tok_secret",
+                },
+                token=admin_tok,
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(set_res["settings"]["cf_api_token_set"])
+            self.assertEqual(set_res["settings"]["cf_api_token"], "")
+
+            # Provision a server -> auto-slugs subdomain & auto-creates SRV record
+            st, srv_res = http_json(
+                f"{self.panel_url}/api/admin/servers",
+                "POST",
+                {
+                    "name": "SkyBlock Alpha",
+                    "owner_id": client_login["user"]["id"],
+                    "node_id": node_id,
+                    "egg_id": 1,
+                },
+                token=admin_tok,
+            )
+            self.assertEqual(st, 201)
+            srv = srv_res["server"]
+            self.assertEqual(srv["subdomain"], "skyblock-alpha")
+            self.assertEqual(srv["display_address"], "skyblock-alpha.rainyclouds.sryze.cc")
+            self.assertTrue(srv["srv_synced"])
+            self.assertTrue(any(c[0] == "POST" and c[2]["name"] == "_minecraft._tcp.skyblock-alpha.rainyclouds.sryze.cc" for c in cf_calls))
+
+            # Client fetches the server -> VPS IP 198.51.100.77 MUST NOT appear anywhere!
+            st, cli_res = http_json(
+                f"{self.panel_url}/api/servers/{srv['id']}",
+                "GET",
+                token=client_tok,
+            )
+            self.assertEqual(st, 200)
+            raw_json = json.dumps(cli_res)
+            self.assertNotIn("198.51.100.77", raw_json)
+            self.assertEqual(cli_res["server"]["display_address"], "skyblock-alpha.rainyclouds.sryze.cc")
+            self.assertEqual(cli_res["server"]["node_fqdn"], "skyblock-alpha.rainyclouds.sryze.cc")
+
+            # Client edits their server address to `bedwars` -> updates Cloudflare SRV via PUT
+            st, upd = http_json(
+                f"{self.panel_url}/api/servers/{srv['id']}/settings",
+                "PUT",
+                {"name": "BedWars Hub", "subdomain": "bedwars"},
+                token=client_tok,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(upd["server"]["display_address"], "bedwars.rainyclouds.sryze.cc")
+            self.assertTrue(any(c[0] == "PUT" and c[2]["name"] == "_minecraft._tcp.bedwars.rainyclouds.sryze.cc" and c[2]["data"]["target"] == "play.rainyclouds.sryze.cc" for c in cf_calls))
+            self.assertNotIn("198.51.100.77", json.dumps(upd))
 
 
 if __name__ == "__main__":

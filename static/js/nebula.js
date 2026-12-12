@@ -127,6 +127,123 @@ export function showModal(title, bodyHtml, wide = false) {
   };
 }
 
+export function showConfirm(message, opts = {}) {
+  const {
+    title = "Confirm Action",
+    confirmText = "Confirm",
+    cancelText = "Cancel",
+    danger = true,
+  } = opts;
+
+  return new Promise((resolve) => {
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop confirm-backdrop";
+    backdrop.innerHTML = `
+      <div class="modal confirm-modal ${danger ? "confirm-danger" : ""}" role="dialog" aria-modal="true">
+        <div class="confirm-head">
+          <div class="confirm-icon ${danger ? "danger" : ""}">${danger ? icons.shield(18) : icons.sparkles(18)}</div>
+          <div style="flex:1;min-width:0">
+            <h3 class="card-title" style="margin:0 0 6px">${esc(title)}</h3>
+            <p class="muted" style="margin:0;font-size:13.5px;line-height:1.5">${esc(message)}</p>
+          </div>
+        </div>
+        <div class="confirm-actions">
+          <button type="button" class="btn" id="cfm-cancel-btn">${esc(cancelText)}</button>
+          <button type="button" class="btn ${danger ? "btn-danger" : "btn-primary"}" id="cfm-ok-btn">${esc(confirmText)}</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(backdrop);
+
+    let done = false;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      window.removeEventListener("keydown", onKey);
+      backdrop.remove();
+      resolve(val);
+    };
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        finish(false);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        finish(true);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    backdrop.onclick = (e) => {
+      if (e.target === backdrop) finish(false);
+    };
+    backdrop.querySelector("#cfm-cancel-btn").onclick = () => finish(false);
+    const okBtn = backdrop.querySelector("#cfm-ok-btn");
+    okBtn.onclick = () => finish(true);
+    okBtn.focus();
+  });
+}
+
+export function showPrompt(message, defaultValue = "", opts = {}) {
+  const {
+    title = "Enter Value",
+    confirmText = "Continue",
+    cancelText = "Cancel",
+    placeholder = "",
+    inputType = "text",
+  } = opts;
+
+  return new Promise((resolve) => {
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop confirm-backdrop";
+    backdrop.innerHTML = `
+      <div class="modal confirm-modal" role="dialog" aria-modal="true">
+        <div class="confirm-head">
+          <div class="confirm-icon">${icons.sliders(18)}</div>
+          <div style="flex:1;min-width:0">
+            <h3 class="card-title" style="margin:0 0 6px">${esc(title)}</h3>
+            <p class="muted" style="margin:0;font-size:13px">${esc(message)}</p>
+          </div>
+        </div>
+        <form id="prm-form">
+          <input class="input ${inputType === "password" ? "" : "mono"}" type="${esc(inputType)}" id="prm-input" value="${esc(defaultValue)}" placeholder="${esc(placeholder)}" required />
+          <div class="confirm-actions">
+            <button type="button" class="btn" id="prm-cancel-btn">${esc(cancelText)}</button>
+            <button type="submit" class="btn btn-primary">${esc(confirmText)}</button>
+          </div>
+        </form>
+      </div>
+    `;
+    document.body.appendChild(backdrop);
+
+    let done = false;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      window.removeEventListener("keydown", onKey);
+      backdrop.remove();
+      resolve(val);
+    };
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        finish(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    backdrop.onclick = (e) => {
+      if (e.target === backdrop) finish(null);
+    };
+    backdrop.querySelector("#prm-cancel-btn").onclick = () => finish(null);
+    const inp = backdrop.querySelector("#prm-input");
+    backdrop.querySelector("#prm-form").onsubmit = (e) => {
+      e.preventDefault();
+      finish(inp.value);
+    };
+    inp.focus();
+    inp.select();
+  });
+}
+
 export function statusPill(status) {
   const s = String(status || "offline").toLowerCase();
   return `<span class="status-pill status-${esc(s)}"><span class="dot"></span>${esc(s)}</span>`;

@@ -19,6 +19,7 @@ import {
   openThemeModal,
   savePinned,
   showModal,
+  showPrompt,
   state,
   statusPill,
 } from "/js/nebula.js";
@@ -600,7 +601,7 @@ function renderServersList() {
             <tbody>
               ${filtered
                 .map((s, idx) => {
-                  const addr = s.primary_allocation ? `${s.node_fqdn}:${s.primary_allocation.port}` : s.node_fqdn;
+                  const addr = s.display_address || (s.primary_allocation ? `${s.node_fqdn}:${s.primary_allocation.port}` : s.node_fqdn);
                   return `
                     <tr style="--stagger:${idx}">
                       <td><button class="star-btn ${pinnedSet.has(s.id) ? "pinned" : ""}" data-pin="${s.id}">${icons.star(14)}</button></td>
@@ -626,12 +627,13 @@ function renderServersList() {
       <div class="grid-2">
         ${filtered
           .map((s, idx) => {
-            const addr = s.primary_allocation ? `${s.node_fqdn}:${s.primary_allocation.port}` : s.node_fqdn;
+            const addr = s.display_address || (s.primary_allocation ? `${s.node_fqdn}:${s.primary_allocation.port}` : s.node_fqdn);
             const memUsed = Number(s.stats?.memory_mb || 0);
             const memPct = s.memory_mb ? Math.min(100, Math.round((memUsed / s.memory_mb) * 100)) : 0;
-            const domainBadge = s.domains?.length
-              ? `<span class="status-pill status-verified">${esc(s.domains[0].domain_name)}</span>`
-              : "";
+            const domainBadge =
+              s.domains?.length && s.domains[0].domain_name !== addr
+                ? `<span class="status-pill status-verified">${esc(s.domains[0].domain_name)}</span>`
+                : "";
             return `
               <div class="card server-card" data-open-server="${s.id}" style="--stagger:${idx}">
                 <div class="flex-between">
@@ -961,7 +963,11 @@ function bindPageEvents() {
     const d2fa = document.getElementById("disable-2fa-btn");
     if (d2fa) {
       d2fa.onclick = async () => {
-        const pw = prompt("Enter your account password to disable 2FA:");
+        const pw = await showPrompt("Enter your account password to disable 2FA:", "", {
+          title: "Disable Two-Factor Auth",
+          confirmText: "Disable 2FA",
+          inputType: "password",
+        });
         if (!pw) return;
         try {
           await api("/api/account/2fa/disable", { method: "POST", body: { password: pw } });

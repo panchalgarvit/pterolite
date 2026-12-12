@@ -15,7 +15,7 @@ import {
   toast,
 } from "/js/api.js";
 import { icons } from "/js/icons.js";
-import { closeModal, showModal, state, statusPill } from "/js/nebula.js";
+import { closeModal, showConfirm, showModal, showPrompt, state, statusPill } from "/js/nebula.js";
 
 export function closeConsoleStream() {
   if (state.consoleSource) {
@@ -27,7 +27,7 @@ export function closeConsoleStream() {
 export function renderServerDetail() {
   const s = state.cache.currentServer;
   if (!s) return `<div class="card">Loading server...</div>`;
-  const addr = s.primary_allocation ? `${s.node_fqdn}:${s.primary_allocation.port}` : s.node_fqdn;
+  const addr = s.display_address || (s.primary_allocation ? `${s.node_fqdn}:${s.primary_allocation.port}` : s.node_fqdn);
   const isMc =
     (s.egg_name || "").toLowerCase().includes("minecraft") ||
     (s.startup_command || "").toLowerCase().includes("java");
@@ -168,15 +168,27 @@ export function renderServerDetail() {
               <input class="input" id="ss-name" value="${esc(s.name)}" required />
             </div>
             <div class="form-group">
+              <label class="form-label">Server Connect Address (Editable Subdomain)</label>
+              <div class="flex-row">
+                <input class="input mono" id="ss-subdomain" value="${esc(s.subdomain || "")}" placeholder="myserver" style="flex:1" pattern="[a-z0-9][a-z0-9-]{0,30}[a-z0-9]|[a-z0-9]" title="Lowercase letters, numbers, and hyphens" />
+                <span class="mono muted">.${esc(s.public_domain || state.meta?.public_domain || "rainyclouds.sryze.cc")}</span>
+              </div>
+              <div class="kpi-sub">${s.srv_synced ? "Cloudflare SRV auto-synced — players can join without entering a port." : "Players connect using this custom hostname."}</div>
+            </div>
+            <div class="form-group">
               <label class="form-label">Description</label>
               <input class="input" id="ss-desc" value="${esc(s.description || "")}" />
             </div>
-            <button class="btn btn-primary" type="submit">Save Details</button>
+            <button class="btn btn-primary" type="submit">Save Details & Address</button>
           </form>
         </div>
 
         <div class="card" style="--stagger:1">
           <div class="card-header"><h3 class="card-title">${icons.shield(16)} Node & Danger Zone</h3></div>
+          <div class="form-group">
+            <div class="kpi-label">Public Connect Address</div>
+            <div class="mono mt-1"><strong>${esc(addr)}</strong></div>
+          </div>
           <div class="form-group">
             <div class="kpi-label">Server UUID</div>
             <div class="flex-between mt-1">
@@ -185,8 +197,8 @@ export function renderServerDetail() {
             </div>
           </div>
           <div class="form-group">
-            <div class="kpi-label">Node Host</div>
-            <div class="mono mt-1">${esc(s.node_name)} (${esc(s.node_fqdn)})</div>
+            <div class="kpi-label">Assigned Node</div>
+            <div class="mt-1">${esc(s.node_name)}</div>
           </div>
           <hr style="border:none;border-top:1px solid var(--border);margin:14px 0" />
           <p class="muted" style="font-size:12.5px">Wiping removes all files inside this server's volume directory cleanly.</p>
@@ -868,7 +880,14 @@ async function loadFilesPane() {
     const bulkDel = document.getElementById("bulk-del-btn");
     if (bulkDel) {
       bulkDel.onclick = async () => {
-        if (!confirm(`Delete ${state.selectedFiles.size} selected item(s)?`)) return;
+        if (
+          !(await showConfirm(`Delete ${state.selectedFiles.size} selected item(s)?`, {
+            title: "Delete Selected Files",
+            confirmText: "Delete",
+          }))
+        ) {
+          return;
+        }
         await api(`/api/servers/${s.id}/files/action`, {
           method: "POST",
           body: { action: "bulk_delete", paths: Array.from(state.selectedFiles) },
@@ -933,7 +952,7 @@ async function loadFilesPane() {
     document.querySelectorAll(".file-ren-btn").forEach((btn) => {
       btn.onclick = async () => {
         const oldP = btn.getAttribute("data-path");
-        const np = prompt("New path/name:", oldP);
+        const np = await showPrompt("New path/name:", oldP, { title: "Rename / Move", confirmText: "Rename" });
         if (!np || np === oldP) return;
         await api(`/api/servers/${s.id}/files/action`, {
           method: "POST",
@@ -945,7 +964,10 @@ async function loadFilesPane() {
     document.querySelectorAll(".file-cp-btn").forEach((btn) => {
       btn.onclick = async () => {
         const oldP = btn.getAttribute("data-path");
-        const np = prompt("Copy destination path:", `${oldP}.copy`);
+        const np = await showPrompt("Copy destination path:", `${oldP}.copy`, {
+          title: "Copy File",
+          confirmText: "Copy",
+        });
         if (!np) return;
         await api(`/api/servers/${s.id}/files/action`, {
           method: "POST",
@@ -958,7 +980,7 @@ async function loadFilesPane() {
     document.querySelectorAll(".file-del-btn").forEach((btn) => {
       btn.onclick = async () => {
         const p = btn.getAttribute("data-path");
-        if (!confirm(`Delete ${p}?`)) return;
+        if (!(await showConfirm(`Delete ${p}?`, { title: "Delete Item", confirmText: "Delete" }))) return;
         await api(`/api/servers/${s.id}/files/action`, {
           method: "POST",
           body: { action: "delete", path: p },
@@ -968,7 +990,11 @@ async function loadFilesPane() {
       };
     });
     document.getElementById("new-folder-btn").onclick = async () => {
-      const name = prompt("New folder name:");
+      const name = await showPrompt("New folder name:", "", {
+        title: "Create Folder",
+        confirmText: "Create Folder",
+        placeholder: "plugins",
+      });
       if (!name) return;
       const p = (state.filePath === "/" ? "" : state.filePath) + "/" + name.trim();
       await api(`/api/servers/${s.id}/files/action`, {
@@ -978,7 +1004,11 @@ async function loadFilesPane() {
       loadFilesPane();
     };
     document.getElementById("new-file-btn").onclick = async () => {
-      const name = prompt("New file name (e.g. server.properties):");
+      const name = await showPrompt("New file name (e.g. server.properties):", "", {
+        title: "Create File",
+        confirmText: "Create File",
+        placeholder: "server.properties",
+      });
       if (!name) return;
       const p = (state.filePath === "/" ? "" : state.filePath) + "/" + name.trim();
       await api(`/api/servers/${s.id}/files/content`, { method: "PUT", body: { path: p, content: "" } });
@@ -1036,7 +1066,10 @@ async function loadDatabasesPane() {
       </div>
     `;
     document.getElementById("new-db-btn").onclick = async () => {
-      const name = prompt("Database name (alphanumeric, _, -):", "app_data");
+      const name = await showPrompt("Database name (alphanumeric, _, -):", "app_data", {
+        title: "Create Database",
+        confirmText: "Create Database",
+      });
       if (!name) return;
       try {
         await api(`/api/servers/${s.id}/databases`, { method: "POST", body: { name } });
@@ -1048,7 +1081,7 @@ async function loadDatabasesPane() {
     };
     document.querySelectorAll(".db-del-btn").forEach((b) => {
       b.onclick = async () => {
-        if (!confirm("Delete this database permanently?")) return;
+        if (!(await showConfirm("Delete this database permanently?", { title: "Delete Database", confirmText: "Delete" }))) return;
         await api(`/api/servers/${s.id}/databases/${b.getAttribute("data-id")}`, { method: "DELETE" });
         loadDatabasesPane();
       };
@@ -1265,7 +1298,10 @@ async function loadBackupsPane() {
       </div>
     `;
     document.getElementById("create-bkp-btn").onclick = async () => {
-      const name = prompt("Backup label:", `Snapshot ${new Date().toLocaleTimeString()}`);
+      const name = await showPrompt("Backup label:", `Snapshot ${new Date().toLocaleTimeString()}`, {
+        title: "Create Backup",
+        confirmText: "Create Backup",
+      });
       if (!name) return;
       await api(`/api/servers/${s.id}/backups`, { method: "POST", body: { name } });
       toast("Backup snapshot created!");
@@ -1294,7 +1330,14 @@ async function loadBackupsPane() {
     });
     document.querySelectorAll(".bkp-rest-btn").forEach((b) => {
       b.onclick = async () => {
-        if (!confirm("Restoring will stop the server and overwrite its current files. Continue?")) return;
+        if (
+          !(await showConfirm("Restoring will stop the server and overwrite its current files. Continue?", {
+            title: "Restore Backup",
+            confirmText: "Restore",
+          }))
+        ) {
+          return;
+        }
         await api(`/api/servers/${s.id}/backups/${b.getAttribute("data-id")}/restore`, { method: "POST" });
         toast("Backup restored!");
       };
@@ -1425,7 +1468,7 @@ async function loadDomainsPane() {
                 </div>
               </div>
               <div class="muted mt-1" style="font-size:12.5px">
-                Target: <span class="mono">${esc(s.node_fqdn)}:${d.target_port}</span> — ${esc(d.dns_detail)}
+                Target: <span class="mono">${esc(s.public_hostname || s.node_fqdn)} (port ${d.target_port})</span> — ${esc(d.dns_detail)}
               </div>
             </div>
           `
@@ -1591,7 +1634,7 @@ function bindServerEvents(onRefreshShell) {
   const heroCopy = document.getElementById("hero-copy-addr");
   if (heroCopy) {
     heroCopy.onclick = () => {
-      const addr = s.primary_allocation ? `${s.node_fqdn}:${s.primary_allocation.port}` : s.node_fqdn;
+      const addr = s.display_address || (s.primary_allocation ? `${s.node_fqdn}:${s.primary_allocation.port}` : s.node_fqdn);
       copyText(addr);
     };
   }
@@ -1742,16 +1785,27 @@ function bindServerEvents(onRefreshShell) {
     if (sf) {
       sf.onsubmit = async (e) => {
         e.preventDefault();
-        const res = await api(`/api/servers/${s.id}/settings`, {
-          method: "PUT",
-          body: {
-            name: document.getElementById("ss-name").value,
-            description: document.getElementById("ss-desc").value,
-          },
-        });
-        state.cache.currentServer = res.server;
-        toast("Server details updated");
-        if (onRefreshShell) onRefreshShell();
+        try {
+          const res = await api(`/api/servers/${s.id}/settings`, {
+            method: "PUT",
+            body: {
+              name: document.getElementById("ss-name").value,
+              subdomain: document.getElementById("ss-subdomain").value,
+              description: document.getElementById("ss-desc").value,
+            },
+          });
+          state.cache.currentServer = res.server;
+          if (res.dns_sync?.synced) {
+            toast(`Saved! Cloudflare SRV synced → ${res.dns_sync.fqdn}`);
+          } else if (res.dns_sync?.configured && !res.dns_sync?.synced) {
+            toast(`Details saved, but SRV sync failed: ${res.dns_sync.detail}`, "err");
+          } else {
+            toast("Server details & address updated");
+          }
+          if (onRefreshShell) onRefreshShell();
+        } catch (err) {
+          toast(err.message, "err");
+        }
       };
     }
     const cu = document.getElementById("copy-srv-uuid");
@@ -1759,7 +1813,14 @@ function bindServerEvents(onRefreshShell) {
     const wb = document.getElementById("wipe-srv-btn");
     if (wb) {
       wb.onclick = async () => {
-        if (!confirm("Wipe ALL files inside this server's volume? This cannot be undone.")) return;
+        if (
+          !(await showConfirm("Wipe ALL files inside this server's volume? This cannot be undone.", {
+            title: "Wipe Server Volume",
+            confirmText: "Wipe Volume",
+          }))
+        ) {
+          return;
+        }
         await api(`/api/servers/${s.id}/wipe`, { method: "POST" });
         toast("Server volume wiped cleanly");
       };

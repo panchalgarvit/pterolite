@@ -2,7 +2,7 @@
 
 import { api, copyText, esc, fmtMb, fmtTime, svgGauge, toast } from "/js/api.js";
 import { icons } from "/js/icons.js";
-import { applyGlobalTheme, closeModal, openThemeModal, showModal, state, statusPill } from "/js/nebula.js";
+import { applyGlobalTheme, closeModal, openThemeModal, showConfirm, showModal, state, statusPill } from "/js/nebula.js";
 
 export function renderAdminOverview() {
   const ov = state.cache.overview;
@@ -162,11 +162,11 @@ export function renderAdminServers() {
     <div class="card">
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Server</th><th>Owner</th><th>Node & Port</th><th>Egg</th><th>Status</th><th>Actions</th></tr></thead>
+          <thead><tr><th>Server</th><th>Owner</th><th>Address & Node</th><th>Egg</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody>
             ${srvs
               .map((s, i) => {
-                const port = s.primary_allocation ? `:${s.primary_allocation.port}` : "";
+                const addr = s.display_address || (s.primary_allocation ? `${s.node_fqdn}:${s.primary_allocation.port}` : s.node_fqdn);
                 return `
                   <tr style="--stagger:${i}">
                     <td>
@@ -174,7 +174,10 @@ export function renderAdminServers() {
                       <div class="mono muted" style="font-size:11px">${esc(s.uuid.slice(0, 12))}</div>
                     </td>
                     <td>${esc(s.owner_username)}</td>
-                    <td class="mono">${esc(s.node_name)} (${esc(s.node_fqdn)}${esc(port)})</td>
+                    <td>
+                      <div class="mono"><strong>${esc(addr)}</strong></div>
+                      <div class="muted" style="font-size:11.5px">${esc(s.node_name)}</div>
+                    </td>
                     <td>${esc(s.egg_name)}</td>
                     <td>${s.suspended ? `<span class="status-pill status-suspended">Suspended</span>` : statusPill(s.status)}</td>
                     <td class="flex-row">
@@ -400,6 +403,44 @@ export function renderAdminSettings() {
           </label>
         </div>
 
+        <hr style="border:none;border-top:1px solid var(--border);margin:18px 0" />
+        <div class="flex-between" style="margin-bottom:10px">
+          <h4 style="margin:0">${icons.globe(15)} Public Domain, IP Masking & Cloudflare SRV Sync</h4>
+          <button type="button" class="btn btn-sm" id="cf-sync-all-btn">${icons.refresh(13)} Sync All Server SRV</button>
+        </div>
+        <p class="muted" style="font-size:12px;margin-top:0">
+          Assigns <code>&lt;servername&gt;.${esc(m.public_domain || "rainyclouds.sryze.cc")}</code> to every server, hides raw VPS IPs from clients, and auto-creates Cloudflare <code>_minecraft._tcp</code> SRV records so players join without typing a port.
+        </p>
+
+        <div class="grid-2">
+          <div class="form-group">
+            <label class="form-label">Public Connect Domain</label>
+            <input class="input mono" id="ps-pub-domain" value="${esc(m.public_domain || "rainyclouds.sryze.cc")}" placeholder="rainyclouds.sryze.cc" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">SRV Target Host (Grey-cloud A record)</label>
+            <input class="input mono" id="ps-srv-target" value="${esc(m.public_srv_target || "")}" placeholder="play.rainyclouds.sryze.cc" />
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="form-group">
+            <label class="form-label">Cloudflare Zone ID (optional)</label>
+            <input class="input mono" id="ps-cf-zone" value="${esc(m.cf_zone_id || "")}" placeholder="32-char Cloudflare Zone ID" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">Cloudflare API Token (Zone → DNS → Edit)</label>
+            <input class="input mono" type="password" id="ps-cf-token" value="" placeholder="${m.cf_api_token_set ? "•••••• (saved — leave blank to keep)" : "Paste API token"}" />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label class="flex-row" style="cursor:pointer">
+            <input type="checkbox" id="ps-mask-ip" ${m.mask_node_ip !== false && m.mask_node_ip !== "0" ? "checked" : ""} />
+            <span>Hide node/VPS IPs from client accounts and server API responses</span>
+          </label>
+        </div>
+
         <button class="btn btn-primary" type="submit">Save Panel Settings</button>
       </form>
     </div>
@@ -540,7 +581,7 @@ export function bindAdminEvents(navigateFn, loadRouteFn, onRefreshShell) {
     });
     document.querySelectorAll(".node-del-btn").forEach((b) => {
       b.onclick = async () => {
-        if (!confirm("Delete this node?")) return;
+        if (!(await showConfirm("Delete this node?", { title: "Delete Node", confirmText: "Delete Node" }))) return;
         try {
           await api(`/api/admin/nodes/${b.getAttribute("data-id")}`, { method: "DELETE" });
           toast("Node deleted");
@@ -573,7 +614,7 @@ export function bindAdminEvents(navigateFn, loadRouteFn, onRefreshShell) {
     });
     document.querySelectorAll(".srv-del-btn").forEach((b) => {
       b.onclick = async () => {
-        if (!confirm("Permanently delete this server and its files?")) return;
+        if (!(await showConfirm("Permanently delete this server and its files?", { title: "Delete Server", confirmText: "Delete Server" }))) return;
         await api(`/api/admin/servers/${b.getAttribute("data-id")}`, { method: "DELETE" });
         toast("Server deleted");
         loadRouteFn();
@@ -658,7 +699,7 @@ export function bindAdminEvents(navigateFn, loadRouteFn, onRefreshShell) {
     });
     document.querySelectorAll(".usr-del-btn").forEach((b) => {
       b.onclick = async () => {
-        if (!confirm("Delete this user account and all of their servers?")) return;
+        if (!(await showConfirm("Delete this user account and all of their servers?", { title: "Delete User", confirmText: "Delete User" }))) return;
         await api(`/api/admin/users/${b.getAttribute("data-id")}`, { method: "DELETE" });
         toast("Account deleted");
         loadRouteFn();
@@ -718,22 +759,50 @@ export function bindAdminEvents(navigateFn, loadRouteFn, onRefreshShell) {
   if (state.route === "admin-settings") {
     const studioBtn = document.getElementById("open-nebula-studio-btn");
     if (studioBtn) studioBtn.onclick = () => openThemeModal(onRefreshShell);
+    const syncBtn = document.getElementById("cf-sync-all-btn");
+    if (syncBtn) {
+      syncBtn.onclick = async () => {
+        syncBtn.disabled = true;
+        try {
+          const r = await api("/api/admin/cloudflare/sync-all", { method: "POST" });
+          const failed = (r.results || []).filter((x) => !x.synced);
+          if (failed.length) {
+            toast(`Synced ${r.synced}/${r.total}: ${failed[0].detail}`, "err");
+          } else {
+            toast(`Synced ${r.synced}/${r.total} Cloudflare SRV records!`);
+          }
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          syncBtn.disabled = false;
+        }
+      };
+    }
     document.getElementById("admin-settings-form").onsubmit = async (e) => {
       e.preventDefault();
+      const body = {
+        panel_name: document.getElementById("ps-name").value,
+        default_theme: document.getElementById("ps-theme").value,
+        announcement_text: document.getElementById("ps-ann-text").value,
+        announcement_type: document.getElementById("ps-ann-type").value,
+        allow_registration: document.getElementById("ps-reg").checked ? "1" : "0",
+        public_domain: document.getElementById("ps-pub-domain").value.trim(),
+        public_srv_target: document.getElementById("ps-srv-target").value.trim(),
+        cf_zone_id: document.getElementById("ps-cf-zone").value.trim(),
+        mask_node_ip: document.getElementById("ps-mask-ip").checked ? "1" : "0",
+      };
+      const tokVal = document.getElementById("ps-cf-token").value.trim();
+      if (tokVal) body.cf_api_token = tokVal;
+
       const res = await api("/api/admin/settings", {
         method: "PUT",
-        body: {
-          panel_name: document.getElementById("ps-name").value,
-          default_theme: document.getElementById("ps-theme").value,
-          announcement_text: document.getElementById("ps-ann-text").value,
-          announcement_type: document.getElementById("ps-ann-type").value,
-          allow_registration: document.getElementById("ps-reg").checked ? "1" : "0",
-        },
+        body,
       });
       state.meta = {
         ...state.meta,
         ...res.settings,
         allow_registration: res.settings.allow_registration === "1",
+        mask_node_ip: res.settings.mask_node_ip !== "0",
         nebula_particles: res.settings.nebula_particles !== "0",
         nebula_blur: Number(res.settings.nebula_blur ?? state.meta.nebula_blur ?? 18),
         nebula_wallpaper_dim: Number(res.settings.nebula_wallpaper_dim ?? state.meta.nebula_wallpaper_dim ?? 0.45),
@@ -839,7 +908,7 @@ function openNodeLinkModal(node, link, loadRouteFn) {
   if (cpWin) cpWin.onclick = () => copyText(link.cli_command_win, "Windows CLI command copied");
   document.getElementById("cp-cfg").onclick = () => copyText(cfgStr, "node_config.json copied");
   document.getElementById("regen-node-tok").onclick = async () => {
-    if (!confirm("Regenerating the token will disconnect the current node until updated. Continue?")) return;
+    if (!(await showConfirm("Regenerating the token will disconnect the current node until updated. Continue?", { title: "Rotate Node Token", confirmText: "Rotate Token" }))) return;
     const res = await api(`/api/admin/nodes/${node.id}/regenerate-token`, { method: "POST" });
     toast("Node token rotated");
     openNodeLinkModal(res.node, res.link, loadRouteFn);
@@ -930,6 +999,13 @@ function openCreateServerModal(loadRouteFn) {
             </select>
           </div>
         </div>
+        <div class="form-group">
+          <label class="form-label">Connect Address Subdomain (optional — auto-generated from name)</label>
+          <div class="flex-row">
+            <input class="input mono" id="cs-subdomain" placeholder="survival" style="flex:1" />
+            <span class="mono muted">.${esc(state.meta?.public_domain || "rainyclouds.sryze.cc")}</span>
+          </div>
+        </div>
         <div class="grid-2">
           <div class="form-group">
             <label class="form-label">Node</label>
@@ -968,6 +1044,7 @@ function openCreateServerModal(loadRouteFn) {
       method: "POST",
       body: {
         name: document.getElementById("cs-name").value,
+        subdomain: document.getElementById("cs-subdomain").value,
         owner_id: Number(document.getElementById("cs-owner").value),
         node_id: Number(document.getElementById("cs-node").value),
         egg_id: Number(document.getElementById("cs-egg").value),
