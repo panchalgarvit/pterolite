@@ -1,4 +1,4 @@
-/** Rainy Clouds — Core Router, Split Nebula Auth, Dock/Rail Shell & Account Security. */
+/** Rainy Clouds — Core Router, Split Nebula Auth, Persistent Floating Dock & Account Security. */
 
 import {
   api,
@@ -13,10 +13,10 @@ import {
 } from "/js/api.js";
 import { icons } from "/js/icons.js";
 import {
-  applyPrefs,
+  applyGlobalTheme,
   openCommandPalette,
   openThemeModal,
-  savePrefs,
+  savePinned,
   showModal,
   state,
   statusPill,
@@ -41,8 +41,19 @@ import {
 const appEl = document.getElementById("app");
 const paletteRoot = document.getElementById("palette-root");
 
+async function refreshGlobalMeta() {
+  try {
+    const meta = await api("/api/panel/meta");
+    state.meta = meta;
+    document.title = `${meta.panel_name || "Rainy Clouds"} — Nebula Control Panel`;
+    applyGlobalTheme();
+  } catch {
+    applyGlobalTheme();
+  }
+}
+
 async function boot() {
-  applyPrefs();
+  applyGlobalTheme();
   initNebulaCanvas();
   initGlobalRipple();
 
@@ -55,13 +66,7 @@ async function boot() {
     }
   });
 
-  try {
-    const meta = await api("/api/panel/meta");
-    state.meta = meta;
-    document.title = `${meta.panel_name || "Rainy Clouds"} — Nebula Control Panel`;
-  } catch {
-    // Fallback to defaults
-  }
+  await refreshGlobalMeta();
 
   try {
     const res = await api("/api/auth/me");
@@ -76,7 +81,6 @@ async function boot() {
 async function navigate(route, opts = {}) {
   closeConsoleStream();
   state.route = route;
-  state.sidebarOpen = false;
   if (opts.serverId) {
     state.selectedServerId = opts.serverId;
     state.serverTab = opts.serverTab || "console";
@@ -93,6 +97,7 @@ async function navigate(route, opts = {}) {
 
 async function loadRouteData() {
   try {
+    await refreshGlobalMeta();
     if (state.route === "servers") {
       const res = await api("/api/servers");
       state.cache.servers = res.servers;
@@ -148,9 +153,14 @@ async function loadRouteData() {
     } else if (state.route === "admin-settings") {
       const res = await api("/api/admin/settings");
       state.meta = {
+        ...state.meta,
         ...res.settings,
         allow_registration: res.settings.allow_registration === "1",
+        nebula_particles: res.settings.nebula_particles !== "0",
+        nebula_blur: Number(res.settings.nebula_blur ?? 18),
+        nebula_wallpaper_dim: Number(res.settings.nebula_wallpaper_dim ?? 0.45),
       };
+      applyGlobalTheme();
       renderShell();
     } else if (state.route === "admin-activity") {
       const res = await api("/api/admin/activity");
@@ -167,6 +177,7 @@ async function loadRouteData() {
 // ======================================================================
 function renderAuth() {
   closeConsoleStream();
+  state.shellUserId = null;
   const isLogin = state.authTab === "login";
   const allowReg = state.meta.allow_registration !== false;
   const brandName = state.meta.panel_name || "Rainy Clouds";
@@ -254,7 +265,7 @@ function renderAuth() {
             isLogin && !state.pending2fa
               ? `
             <div class="demo-pills">
-              <span>Quick fill:</span>
+              <span>Demo fill:</span>
               <div class="flex-row">
                 <button type="button" class="btn btn-sm" id="fill-admin">Admin</button>
                 <button type="button" class="btn btn-sm" id="fill-client">Client</button>
@@ -337,7 +348,7 @@ function renderAuth() {
 }
 
 // ======================================================================
-// Nebula Shell (Sidebar Rail + Bottom Floating Dock)
+// Persistent Centered Floating Dock Shell (Zero Dock Snapping/Jumping)
 // ======================================================================
 function routeTitle() {
   const map = {
@@ -356,91 +367,26 @@ function routeTitle() {
   return map[state.route] || state.meta.panel_name || "Rainy Clouds";
 }
 
-function renderShell() {
+function mountPersistentShell() {
   const u = state.user;
   const isAdmin = u && u.role === "admin";
-  const isCompact = state.prefs.dock === "compact";
   const brandName = state.meta.panel_name || "Rainy Clouds";
 
-  const navBtn = (id, label, icon) =>
-    `<button class="nav-item ${state.route === id || (id === "servers" && state.route === "server-detail") ? "active" : ""}" data-nav="${id}" title="${label}">
-      <span class="nav-icon">${icon}</span>
-      <span class="hide-compact">${label}</span>
-    </button>`;
-
   const dockBtn = (id, label, icon) =>
-    `<button class="dock-btn ${state.route === id || (id === "servers" && state.route === "server-detail") ? "active" : ""}" data-nav="${id}" title="${label}">${icon}</button>`;
-
-  const annText = (state.meta.announcement_text || "").trim();
-  const annType = state.meta.announcement_type || "info";
+    `<button class="dock-btn" data-nav="${id}" data-tip="${esc(label)}" aria-label="${esc(label)}">${icon}</button>`;
 
   appEl.innerHTML = `
     <div class="shell">
-      <aside class="sidebar ${state.sidebarOpen ? "open" : ""} ${isCompact ? "compact" : ""}">
-        <div class="brand" style="padding: 2px 4px;">
-          <div class="brand-badge">${cloudLogoSvg(24)}</div>
-          <div class="hide-compact">
-            <div class="brand-text-grad">${esc(brandName)}</div>
-            <div style="font-size:11px;font-weight:500;color:var(--text-dim)">Nebula Control</div>
-          </div>
-        </div>
-
-        <div class="sidebar-section">
-          <div class="sidebar-label hide-compact">Client Area</div>
-          ${navBtn("servers", "My Servers", icons.server(17))}
-          ${navBtn("account", "Account & 2FA", icons.key(17))}
-        </div>
-
-        ${
-          isAdmin
-            ? `
-          <div class="sidebar-section">
-            <div class="sidebar-label hide-compact">Administration</div>
-            ${navBtn("admin-overview", "Overview", icons.activity(17))}
-            ${navBtn("admin-nodes", "Nodes & Linking", icons.link(17))}
-            ${navBtn("admin-servers", "Servers", icons.settings(17))}
-            ${navBtn("admin-users", "Users", icons.users(17))}
-            ${navBtn("admin-domains", "Domains", icons.globe(17))}
-            ${navBtn("admin-eggs", "Eggs / Templates", icons.layers(17))}
-            ${navBtn("admin-settings", "Panel Settings", icons.sliders(17))}
-            ${navBtn("admin-activity", "Audit Log", icons.shield(17))}
-          </div>`
-            : ""
-        }
-
-        <div class="sidebar-footer">
-          <button class="nav-item" id="theme-open-btn" title="Nebula Theme Studio">
-            <span class="nav-icon">${icons.palette(17)}</span>
-            <span class="hide-compact">Nebula Studio</span>
-          </button>
-          <button class="nav-item" id="toggle-rail-btn" title="Toggle Compact Sidebar">
-            <span class="nav-icon">${icons.grid(17)}</span>
-            <span class="hide-compact">${isCompact ? "Expand Rail" : "Compact Rail"}</span>
-          </button>
-          <div class="user-chip mt-1">
-            <div class="hide-compact" style="min-width:0">
-              <div class="user-chip-name">${esc(u.username)}</div>
-              <div style="font-size:11px;color:var(--text-dim);overflow:hidden;text-overflow:ellipsis">${esc(u.email)}</div>
-            </div>
-            <span class="role-badge role-${esc(u.role)}">${esc(u.role)}</span>
-          </div>
-          <button class="btn btn-sm" id="logout-btn" style="width:100%;margin-top:8px">
-            ${icons.logout(15)}
-            <span class="hide-compact">Sign Out</span>
-          </button>
-        </div>
-      </aside>
-
       <div class="main-area">
-        ${
-          annText
-            ? `<div class="announcement-bar ann-${esc(annType)}">${icons.bell(15)} <span>${esc(annText)}</span></div>`
-            : ""
-        }
+        <div id="announcement-slot"></div>
         <header class="topbar">
           <div class="topbar-title">
-            <button class="mobile-menu-btn" id="mobile-menu-btn">☰</button>
-            <span>${esc(routeTitle())}</span>
+            <div class="brand" style="gap:10px">
+              <div class="brand-badge" style="width:34px;height:34px;border-radius:10px">${cloudLogoSvg(20)}</div>
+              <span class="brand-text-grad hide-sm" id="topbar-brand-name">${esc(brandName)}</span>
+            </div>
+            <span class="muted hide-sm" style="font-weight:400">/</span>
+            <span id="topbar-title-text">${esc(routeTitle())}</span>
           </div>
           <div class="flex-row">
             <button class="cmd-k-trigger" id="cmd-k-btn">
@@ -448,23 +394,19 @@ function renderShell() {
               <span class="hide-sm">Quick Jump...</span>
               <span class="kbd">Ctrl+K</span>
             </button>
-            <button class="btn btn-sm" id="top-theme-btn" title="Nebula Theme Studio">${icons.palette(15)}</button>
-            ${
-              state.route === "server-detail"
-                ? `<button class="btn btn-sm" id="back-to-servers">← All Servers</button>`
-                : ""
-            }
+            <span id="topbar-extra"></span>
             <button class="btn btn-sm" id="refresh-btn">${icons.refresh(14)} <span class="hide-sm">Refresh</span></button>
+            <div class="user-chip" style="padding:5px 10px">
+              <span class="user-chip-name">${esc(u.username)}</span>
+              <span class="role-badge role-${esc(u.role)}">${esc(u.role)}</span>
+            </div>
           </div>
         </header>
 
-        <main class="content" id="page-content">
-          ${renderPageBody()}
-        </main>
+        <main class="content" id="page-content"></main>
       </div>
 
-      <!-- Nebula Floating Bottom Dock -->
-      <nav class="nebula-dock" aria-label="Nebula Floating Dock">
+      <nav class="nebula-dock" id="nebula-dock" aria-label="Nebula Floating Dock">
         ${dockBtn("servers", "My Servers", icons.server(18))}
         ${dockBtn("account", "Account & 2FA", icons.key(18))}
         ${
@@ -476,46 +418,80 @@ function renderShell() {
                ${dockBtn("admin-users", "Users", icons.users(18))}
                ${dockBtn("admin-domains", "Domains", icons.globe(18))}
                ${dockBtn("admin-eggs", "Eggs", icons.layers(18))}
-               ${dockBtn("admin-settings", "Panel Settings", icons.sliders(18))}`
-            : ""
+               ${dockBtn("admin-settings", "Panel Settings", icons.sliders(18))}
+               ${dockBtn("admin-activity", "Audit Log", icons.shield(18))}
+               <span class="dock-sep"></span>
+               <button class="dock-btn" id="dock-theme-btn" data-tip="Nebula Studio (Global Theme)" aria-label="Nebula Studio">${icons.palette(18)}</button>`
+            : `<span class="dock-sep"></span>`
         }
-        <span class="dock-sep"></span>
-        <button class="dock-btn" id="dock-theme-btn" title="Nebula Theme Studio">${icons.palette(18)}</button>
-        <button class="dock-btn" id="dock-logout-btn" title="Sign Out">${icons.logout(18)}</button>
+        <button class="dock-btn" id="dock-logout-btn" data-tip="Sign Out" aria-label="Sign Out">${icons.logout(18)}</button>
       </nav>
     </div>
   `;
 
-  document.querySelectorAll("[data-nav]").forEach((btn) => {
+  state.shellUserId = `${u.id}:${u.role}`;
+
+  document.querySelectorAll("#nebula-dock [data-nav]").forEach((btn) => {
     btn.onclick = () => navigate(btn.getAttribute("data-nav"));
   });
-  document.getElementById("theme-open-btn").onclick = () => openThemeModal(renderShell);
-  document.getElementById("top-theme-btn").onclick = () => openThemeModal(renderShell);
-  document.getElementById("dock-theme-btn").onclick = () => openThemeModal(renderShell);
-  document.getElementById("toggle-rail-btn").onclick = () => {
-    state.prefs.dock = state.prefs.dock === "compact" ? "rail" : "compact";
-    applyPrefs();
-    renderShell();
-  };
-  document.getElementById("cmd-k-btn").onclick = () => openCommandPalette(navigate, renderShell);
-  const menuBtn = document.getElementById("mobile-menu-btn");
-  if (menuBtn) {
-    menuBtn.onclick = () => {
-      state.sidebarOpen = !state.sidebarOpen;
-      renderShell();
-    };
+  const dockThemeBtn = document.getElementById("dock-theme-btn");
+  if (dockThemeBtn) {
+    dockThemeBtn.onclick = () => openThemeModal(renderShell);
   }
+  document.getElementById("cmd-k-btn").onclick = () => openCommandPalette(navigate, renderShell);
   document.getElementById("refresh-btn").onclick = () => loadRouteData();
-  const backBtn = document.getElementById("back-to-servers");
-  if (backBtn) backBtn.onclick = () => navigate("servers");
-
-  const doLogout = async () => {
+  document.getElementById("dock-logout-btn").onclick = async () => {
     await api("/api/auth/logout", { method: "POST" });
     state.user = null;
+    state.shellUserId = null;
     renderAuth();
   };
-  document.getElementById("logout-btn").onclick = doLogout;
-  document.getElementById("dock-logout-btn").onclick = doLogout;
+}
+
+function renderShell() {
+  const u = state.user;
+  if (!u) return;
+
+  if (state.shellUserId !== `${u.id}:${u.role}` || !document.getElementById("nebula-dock")) {
+    mountPersistentShell();
+  }
+
+  // Update brand, announcement, title, and dock active state in place (dock stays fixed & centered!)
+  const brandEl = document.getElementById("topbar-brand-name");
+  if (brandEl) brandEl.textContent = state.meta.panel_name || "Rainy Clouds";
+
+  const titleEl = document.getElementById("topbar-title-text");
+  if (titleEl) titleEl.textContent = routeTitle();
+
+  const annSlot = document.getElementById("announcement-slot");
+  if (annSlot) {
+    const annText = (state.meta.announcement_text || "").trim();
+    const annType = state.meta.announcement_type || "info";
+    annSlot.innerHTML = annText
+      ? `<div class="announcement-bar ann-${esc(annType)}">${icons.bell(15)} <span>${esc(annText)}</span></div>`
+      : "";
+  }
+
+  const extraEl = document.getElementById("topbar-extra");
+  if (extraEl) {
+    extraEl.innerHTML =
+      state.route === "server-detail"
+        ? `<button class="btn btn-sm" id="back-to-servers">← All Servers</button>`
+        : "";
+    const backBtn = document.getElementById("back-to-servers");
+    if (backBtn) backBtn.onclick = () => navigate("servers");
+  }
+
+  document.querySelectorAll("#nebula-dock [data-nav]").forEach((btn) => {
+    const id = btn.getAttribute("data-nav");
+    const isActive = state.route === id || (id === "servers" && state.route === "server-detail");
+    btn.classList.toggle("active", isActive);
+  });
+
+  const pageContent = document.getElementById("page-content");
+  if (pageContent) {
+    pageContent.innerHTML = renderPageBody();
+  }
 
   bindPageEvents();
 }
@@ -864,7 +840,7 @@ function bindPageEvents() {
         if (arr.has(sid)) arr.delete(sid);
         else arr.add(sid);
         state.prefs.pinnedServers = Array.from(arr);
-        savePrefs();
+        savePinned();
         renderShell();
       };
     });
@@ -920,6 +896,7 @@ function bindPageEvents() {
       });
       state.user = res.user;
       toast("Profile updated");
+      state.shellUserId = null;
       renderShell();
     };
     document.getElementById("pw-form").onsubmit = async (e) => {

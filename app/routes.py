@@ -269,6 +269,11 @@ class ApiRouter:
                     "announcement_type": s.get("announcement_type", "info"),
                     "allow_registration": s.get("allow_registration", "1") == "1",
                     "default_theme": s.get("default_theme", "cyan"),
+                    "nebula_motion": s.get("nebula_motion", "normal"),
+                    "nebula_blur": int(s.get("nebula_blur", "18") or 18),
+                    "nebula_particles": s.get("nebula_particles", "1") == "1",
+                    "nebula_wallpaper_url": s.get("nebula_wallpaper_url", ""),
+                    "nebula_wallpaper_dim": float(s.get("nebula_wallpaper_dim", "0.45") or 0.45),
                     "maintenance_message": s.get("maintenance_message", ""),
                 }
             )
@@ -706,6 +711,58 @@ class ApiRouter:
                 return err("Invalid power action. Must be start, stop, restart, or kill.", 400)
 
             runtime_payload = _build_node_runtime_payload(self.db, srv)
+            if action in ("start", "restart"):
+                mc_prof = detect_server_mc_profile(srv)
+                jar_name = runtime_payload["env"].get("SERVER_JARFILE", "").strip()
+                if mc_prof["is_minecraft"] and jar_name:
+                    try:
+                        listed = call_node(srv, "POST", f"/api/servers/{srv['uuid']}/files/list", {"path": "/"})
+                        existing_files = {e["name"] for e in (listed.get("entries") or []) if not e.get("is_dir")}
+                        if jar_name not in existing_files:
+                            self.hub.publish(
+                                srv["uuid"],
+                                "log",
+                                {
+                                    "ts": utc_now(),
+                                    "stream": "daemon",
+                                    "text": f"[Rainy Clouds] {jar_name} not found — auto-downloading {mc_prof['loader']} {mc_prof['mc_version']}...",
+                                },
+                            )
+                            jar_info = resolve_server_jar_url(mc_prof["loader"], mc_prof["mc_version"])
+                            call_node(
+                                srv,
+                                "POST",
+                                f"/api/servers/{srv['uuid']}/files/fetch_url",
+                                {"url": jar_info["url"], "path": f"/{jar_name}"},
+                                timeout=90.0,
+                            )
+                            if "eula.txt" not in existing_files:
+                                call_node(
+                                    srv,
+                                    "POST",
+                                    f"/api/servers/{srv['uuid']}/files/write",
+                                    {"path": "/eula.txt", "content": "eula=true\n"},
+                                )
+                            self.hub.publish(
+                                srv["uuid"],
+                                "log",
+                                {
+                                    "ts": utc_now(),
+                                    "stream": "daemon",
+                                    "text": f"[Rainy Clouds] Installed {jar_info['detail']} and accepted eula.txt.",
+                                },
+                            )
+                    except Exception as exc:
+                        self.hub.publish(
+                            srv["uuid"],
+                            "log",
+                            {
+                                "ts": utc_now(),
+                                "stream": "stderr",
+                                "text": f"[Rainy Clouds] Auto-JAR install failed: {exc}",
+                            },
+                        )
+
             try:
                 res = call_node(
                     srv,
@@ -2323,34 +2380,6 @@ class ApiRouter:
                 bd["enabled"] = bool(bd["enabled"])
                 return ok({"base_domain": bd}, status=201)
 
-            if len(parts) == 2 and parts[1].isdigit() and method == "PUT":
-                eid = int(parts[1])
-                with self.db.read() as conn:
-                    existing = row_to_dict(conn.execute("SELECT * FROM eggs WHERE id = ?", (eid,)).fetchone())
-                if not existing:
-                    return err("Egg not found", 404)
-                name = str(body.get("name") or existing["name"]).strip()
-                category = str(body.get("category") or existing["category"]).strip()
-                desc = str(body.get("description") if "description" in body else existing["description"]).strip()
-                startup_cmd = str(body.get("startup_command") or existing["startup_command"]).strip()
-                stop_cmd = str(body.get("stop_command") or existing["stop_command"]).strip()
-                default_port = int(body.get("default_port") or existing["default_port"])
-                env_schema = body.get("env_schema") if "env_schema" in body else json.loads(existing["env_schema_json"] or "[]")
-                try:
-                    with self.db.write() as conn:
-                        conn.execute(
-                            """
-                            UPDATE eggs SET name=?, category=?, description=?, startup_command=?, stop_command=?, default_port=?, env_schema_json=?
-                            WHERE id=?
-                            """,
-                            (name, category, desc, startup_cmd, stop_cmd, default_port, json.dumps(env_schema), eid),
-                        )
-                        egg = dict(conn.execute("SELECT * FROM eggs WHERE id = ?", (eid,)).fetchone())
-                except sqlite3.IntegrityError:
-                    return err("An egg with this name already exists", 409)
-                egg["env_schema"] = json.loads(egg.pop("env_schema_json") or "[]")
-                return ok({"egg": egg})
-
             if len(parts) == 2 and parts[1].isdigit() and method == "DELETE":
                 with self.db.write() as conn:
                     cur = conn.execute("DELETE FROM base_domains WHERE id = ?", (int(parts[1]),))
@@ -2368,6 +2397,11 @@ class ApiRouter:
                     "announcement_type",
                     "allow_registration",
                     "default_theme",
+                    "nebula_motion",
+                    "nebula_blur",
+                    "nebula_particles",
+                    "nebula_wallpaper_url",
+                    "nebula_wallpaper_dim",
                     "maintenance_message",
                 }
                 with self.db.write() as conn:

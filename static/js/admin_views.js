@@ -2,7 +2,7 @@
 
 import { api, copyText, esc, fmtMb, fmtTime, svgGauge, toast } from "/js/api.js";
 import { icons } from "/js/icons.js";
-import { closeModal, showModal, state, statusPill } from "/js/nebula.js";
+import { applyGlobalTheme, closeModal, openThemeModal, showModal, state, statusPill } from "/js/nebula.js";
 
 export function renderAdminOverview() {
   const ov = state.cache.overview;
@@ -353,7 +353,10 @@ export function renderAdminSettings() {
   const m = state.meta || {};
   return `
     <div class="card" style="max-width:740px">
-      <div class="card-header"><h3 class="card-title">${icons.sliders(16)} Global Panel & Nebula Banner Settings</h3></div>
+      <div class="card-header">
+        <h3 class="card-title">${icons.sliders(16)} Global Panel & Nebula Banner Settings</h3>
+        <button class="btn btn-primary btn-sm" id="open-nebula-studio-btn">${icons.palette(14)} Nebula Theme Studio</button>
+      </div>
       <form id="admin-settings-form">
         <div class="grid-2">
           <div class="form-group">
@@ -711,6 +714,8 @@ export function bindAdminEvents(navigateFn, loadRouteFn, onRefreshShell) {
   }
 
   if (state.route === "admin-settings") {
+    const studioBtn = document.getElementById("open-nebula-studio-btn");
+    if (studioBtn) studioBtn.onclick = () => openThemeModal(onRefreshShell);
     document.getElementById("admin-settings-form").onsubmit = async (e) => {
       e.preventDefault();
       const res = await api("/api/admin/settings", {
@@ -724,10 +729,15 @@ export function bindAdminEvents(navigateFn, loadRouteFn, onRefreshShell) {
         },
       });
       state.meta = {
+        ...state.meta,
         ...res.settings,
         allow_registration: res.settings.allow_registration === "1",
+        nebula_particles: res.settings.nebula_particles !== "0",
+        nebula_blur: Number(res.settings.nebula_blur ?? state.meta.nebula_blur ?? 18),
+        nebula_wallpaper_dim: Number(res.settings.nebula_wallpaper_dim ?? state.meta.nebula_wallpaper_dim ?? 0.45),
       };
-      toast("Panel settings saved!");
+      applyGlobalTheme();
+      toast("Panel settings saved globally for all users!");
       if (onRefreshShell) onRefreshShell();
     };
   }

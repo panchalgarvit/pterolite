@@ -321,6 +321,11 @@ class Database:
                 "announcement_type": "info",
                 "allow_registration": "1",
                 "default_theme": "cyan",
+                "nebula_motion": "normal",
+                "nebula_blur": "18",
+                "nebula_particles": "1",
+                "nebula_wallpaper_url": "",
+                "nebula_wallpaper_dim": "0.45",
                 "maintenance_message": "",
             }
             for k, v in default_settings.items():

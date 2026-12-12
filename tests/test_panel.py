@@ -529,15 +529,31 @@ class PteroLiteIntegrationTest(unittest.TestCase):
         self.assertEqual(st, 200)
         admin_tok = adm_login["token"]
 
-        # Update announcement banner
+        # Update announcement banner & global Nebula theme settings (admin only)
         st, upd_set = http_json(
             f"{self.panel_url}/api/admin/settings",
             "PUT",
-            {"announcement_text": "Cluster upgrade active", "announcement_type": "info"},
+            {
+                "announcement_text": "Cluster upgrade active",
+                "announcement_type": "info",
+                "default_theme": "violet",
+                "nebula_motion": "hyper",
+                "nebula_blur": "22",
+                "nebula_particles": "0",
+            },
             token=admin_tok,
         )
         self.assertEqual(st, 200)
         self.assertEqual(upd_set["settings"]["announcement_text"], "Cluster upgrade active")
+        self.assertEqual(upd_set["settings"]["default_theme"], "violet")
+
+        # Verify public /api/panel/meta exposes admin-selected theme to all users
+        st, meta2 = http_json(f"{self.panel_url}/api/panel/meta", "GET")
+        self.assertEqual(st, 200)
+        self.assertEqual(meta2["default_theme"], "violet")
+        self.assertEqual(meta2["nebula_motion"], "hyper")
+        self.assertEqual(meta2["nebula_blur"], 22)
+        self.assertFalse(meta2["nebula_particles"])
 
         # 2. Check Paper & Fabric eggs default to MC 26.3
         st, eggs_res = http_json(f"{self.panel_url}/api/admin/eggs", "GET", token=admin_tok)
@@ -557,6 +573,15 @@ class PteroLiteIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(st, 201)
         user_tok = reg["token"]
+
+        # Clients cannot modify global theme settings
+        st, _ = http_json(
+            f"{self.panel_url}/api/admin/settings",
+            "PUT",
+            {"default_theme": "rose"},
+            token=user_tok,
+        )
+        self.assertEqual(st, 403)
 
         st, setup_res = http_json(f"{self.panel_url}/api/account/2fa/setup", "POST", token=user_tok)
         self.assertEqual(st, 200)

@@ -1,34 +1,15 @@
-/** Rainy Clouds — Shared State, Nebula Theme Studio, Modals, and Command Palette. */
+/** Rainy Clouds — Shared State, Admin-Controlled Global Nebula Theme Studio, Modals, and Command Palette. */
 
-import { esc, setParticlesEnabled } from "/js/api.js";
+import { api, esc, setParticlesEnabled, toast } from "/js/api.js";
 import { icons } from "/js/icons.js";
 
-const PREFS_KEY = "rainy_clouds_nebula_v2";
+const PINNED_KEY = "rainy_clouds_pinned_v1";
 
-export function loadPrefs() {
+export function loadPinned() {
   try {
-    return {
-      theme: "cyan",
-      motion: "normal",
-      dock: "rail", // "rail" | "bottom" | "compact"
-      blur: 18,
-      particles: true,
-      wallpaperUrl: "",
-      wallpaperDim: 0.45,
-      pinnedServers: [],
-      ...JSON.parse(localStorage.getItem(PREFS_KEY) || "{}"),
-    };
+    return JSON.parse(localStorage.getItem(PINNED_KEY) || "[]");
   } catch {
-    return {
-      theme: "cyan",
-      motion: "normal",
-      dock: "rail",
-      blur: 18,
-      particles: true,
-      wallpaperUrl: "",
-      wallpaperDim: 0.45,
-      pinnedServers: [],
-    };
+    return [];
   }
 }
 
@@ -40,15 +21,22 @@ export const state = {
     announcement_type: "info",
     allow_registration: true,
     default_theme: "cyan",
+    nebula_motion: "normal",
+    nebula_blur: 18,
+    nebula_particles: true,
+    nebula_wallpaper_url: "",
+    nebula_wallpaper_dim: 0.45,
     maintenance_message: "",
   },
-  prefs: loadPrefs(),
+  prefs: {
+    pinnedServers: loadPinned(),
+  },
   route: "servers",
   authTab: "login",
   pending2fa: null,
   serverFilter: "all",
   serverSearch: "",
-  serverViewMode: "grid", // "grid" | "list"
+  serverViewMode: "grid",
   selectedServerId: null,
   serverTab: "console",
   filePath: "/",
@@ -63,7 +51,7 @@ export const state = {
   cmdHistoryIdx: -1,
   memHistory: [0, 0, 0, 0, 0, 0, 0, 0],
   cpuHistory: [0, 0, 0, 0, 0, 0, 0, 0],
-  sidebarOpen: false,
+  shellUserId: null,
   cache: {
     servers: [],
     currentServer: null,
@@ -83,30 +71,35 @@ export const state = {
   },
 };
 
-export function savePrefs() {
-  localStorage.setItem(PREFS_KEY, JSON.stringify(state.prefs));
+export function savePinned() {
+  localStorage.setItem(PINNED_KEY, JSON.stringify(state.prefs.pinnedServers || []));
 }
 
-export function applyPrefs() {
-  const p = state.prefs;
-  document.documentElement.setAttribute("data-theme", p.theme);
-  document.documentElement.setAttribute("data-motion", p.motion);
-  document.documentElement.setAttribute("data-dock", p.dock === "bottom" ? "bottom" : "rail");
-  document.documentElement.style.setProperty("--glass-blur", `${p.blur}px`);
-  document.documentElement.style.setProperty("--wall-dim", String(p.wallpaperDim ?? 0.45));
-  setParticlesEnabled(p.particles);
+export function applyGlobalTheme() {
+  const m = state.meta || {};
+  const theme = m.default_theme || "cyan";
+  const motion = m.nebula_motion || "normal";
+  const blur = Number(m.nebula_blur ?? 18);
+  const particles = m.nebula_particles !== false;
+  const wallUrl = (m.nebula_wallpaper_url || "").trim();
+  const wallDim = Number(m.nebula_wallpaper_dim ?? 0.45);
+
+  document.documentElement.setAttribute("data-theme", theme);
+  document.documentElement.setAttribute("data-motion", motion);
+  document.documentElement.style.setProperty("--glass-blur", `${blur}px`);
+  document.documentElement.style.setProperty("--wall-dim", String(wallDim));
+  setParticlesEnabled(particles);
 
   const wall = document.getElementById("nebula-wallpaper");
   if (wall) {
-    if (p.wallpaperUrl && p.wallpaperUrl.trim()) {
-      wall.style.backgroundImage = `url("${p.wallpaperUrl.replace(/"/g, '\\"')}")`;
+    if (wallUrl) {
+      wall.style.backgroundImage = `url("${wallUrl.replace(/"/g, '\\"')}")`;
       wall.classList.add("active");
     } else {
       wall.style.backgroundImage = "";
       wall.classList.remove("active");
     }
   }
-  savePrefs();
 }
 
 export function closeModal() {
@@ -140,6 +133,11 @@ export function statusPill(status) {
 }
 
 export function openThemeModal(onShellRefresh) {
+  if (!state.user || state.user.role !== "admin") {
+    toast("Theme customization is managed by administrators.", "err");
+    return;
+  }
+  const m = state.meta;
   const presets = [
     { id: "cyan", name: "Rainy Cyan", color: "#38bdf8" },
     { id: "violet", name: "Nebula Violet", color: "#c084fc" },
@@ -147,16 +145,18 @@ export function openThemeModal(onShellRefresh) {
     { id: "rose", name: "Crimson Eclipse", color: "#fb7185" },
     { id: "amber", name: "Solar Amber", color: "#fbbf24" },
   ];
+
   showModal(
-    `${state.meta.panel_name} — Nebula Theme Studio`,
+    `${m.panel_name || "Rainy Clouds"} — Global Nebula Studio (All Users)`,
     `
+      <p class="muted" style="margin-top:0;font-size:12.5px">Changes saved here apply globally for all client & admin accounts.</p>
       <div class="form-group">
-        <label class="form-label">Nebula Accent Preset</label>
+        <label class="form-label">Global Accent Preset</label>
         <div class="swatch-grid">
           ${presets
             .map(
               (pr) => `
-            <button type="button" class="swatch-btn ${state.prefs.theme === pr.id ? "active" : ""}" data-set-theme="${pr.id}">
+            <button type="button" class="swatch-btn ${m.default_theme === pr.id ? "active" : ""}" data-set-theme="${pr.id}">
               <span class="swatch-dot" style="background:${pr.color};box-shadow:0 0 10px ${pr.color}"></span>
               ${pr.name}
             </button>
@@ -168,92 +168,96 @@ export function openThemeModal(onShellRefresh) {
 
       <div class="grid-2 mt-2">
         <div class="form-group">
-          <label class="form-label">Navigation Layout</label>
-          <select class="select" id="pref-dock">
-            <option value="rail" ${state.prefs.dock === "rail" ? "selected" : ""}>Sidebar Rail (Expanded)</option>
-            <option value="compact" ${state.prefs.dock === "compact" ? "selected" : ""}>Compact Icon Rail</option>
-            <option value="bottom" ${state.prefs.dock === "bottom" ? "selected" : ""}>Nebula Floating Bottom Dock</option>
+          <label class="form-label">Animation Speed</label>
+          <select class="select" id="pref-motion">
+            <option value="normal" ${m.nebula_motion === "normal" ? "selected" : ""}>Smooth (Default)</option>
+            <option value="hyper" ${m.nebula_motion === "hyper" ? "selected" : ""}>Hyper Snappy</option>
+            <option value="reduced" ${m.nebula_motion === "reduced" ? "selected" : ""}>Reduced Motion</option>
           </select>
         </div>
         <div class="form-group">
-          <label class="form-label">Animation Speed</label>
-          <select class="select" id="pref-motion">
-            <option value="normal" ${state.prefs.motion === "normal" ? "selected" : ""}>Smooth (Default)</option>
-            <option value="hyper" ${state.prefs.motion === "hyper" ? "selected" : ""}>Hyper Snappy</option>
-            <option value="reduced" ${state.prefs.motion === "reduced" ? "selected" : ""}>Reduced Motion</option>
-          </select>
+          <label class="form-label">Glass Blur (<span id="blur-val">${m.nebula_blur ?? 18}</span>px)</label>
+          <input type="range" min="0" max="30" value="${m.nebula_blur ?? 18}" id="pref-blur" style="width:100%;margin-top:8px" />
         </div>
       </div>
 
       <div class="grid-2">
         <div class="form-group">
-          <label class="form-label">Glass Blur (<span id="blur-val">${state.prefs.blur}</span>px)</label>
-          <input type="range" min="0" max="30" value="${state.prefs.blur}" id="pref-blur" style="width:100%;margin-top:8px" />
+          <label class="form-label">Custom Wallpaper URL (optional)</label>
+          <input class="input mono" id="pref-wall" value="${esc(m.nebula_wallpaper_url || "")}" placeholder="https://images.unsplash.com/..." />
         </div>
         <div class="form-group">
-          <label class="form-label">Wallpaper Dimness (<span id="dim-val">${Math.round((state.prefs.wallpaperDim ?? 0.45) * 100)}</span>%)</label>
-          <input type="range" min="10" max="90" value="${Math.round((state.prefs.wallpaperDim ?? 0.45) * 100)}" id="pref-dim" style="width:100%;margin-top:8px" />
-        </div>
-      </div>
-
-      <div class="form-group">
-        <label class="form-label">Custom Nebula Wallpaper URL (optional)</label>
-        <div class="flex-row">
-          <input class="input mono" id="pref-wall" value="${esc(state.prefs.wallpaperUrl || "")}" placeholder="https://images.unsplash.com/..." style="flex:1" />
-          <button type="button" class="btn btn-sm" id="clear-wall-btn">Clear</button>
+          <label class="form-label">Wallpaper Dimness (<span id="dim-val">${Math.round((m.nebula_wallpaper_dim ?? 0.45) * 100)}</span>%)</label>
+          <input type="range" min="10" max="90" value="${Math.round((m.nebula_wallpaper_dim ?? 0.45) * 100)}" id="pref-dim" style="width:100%;margin-top:8px" />
         </div>
       </div>
 
       <div class="flex-between mt-2">
         <label class="flex-row" style="cursor:pointer">
-          <input type="checkbox" id="pref-particles" ${state.prefs.particles ? "checked" : ""} />
+          <input type="checkbox" id="pref-particles" ${m.nebula_particles !== false ? "checked" : ""} />
           <span>Animated Rain & Starfield Canvas</span>
         </label>
-        <button type="button" class="btn btn-primary btn-sm" id="theme-done-btn">Done</button>
+        <div class="flex-row">
+          <button type="button" class="btn btn-sm" id="clear-wall-btn">Clear Wallpaper</button>
+          <button type="button" class="btn btn-primary btn-sm" id="theme-save-btn">Save Global Theme</button>
+        </div>
       </div>
     `
   );
 
+  const preview = () => {
+    m.nebula_motion = document.getElementById("pref-motion").value;
+    m.nebula_blur = Number(document.getElementById("pref-blur").value);
+    m.nebula_wallpaper_url = document.getElementById("pref-wall").value.trim();
+    m.nebula_wallpaper_dim = Number(document.getElementById("pref-dim").value) / 100;
+    m.nebula_particles = document.getElementById("pref-particles").checked;
+    applyGlobalTheme();
+  };
+
   document.querySelectorAll("[data-set-theme]").forEach((b) => {
     b.onclick = () => {
-      state.prefs.theme = b.getAttribute("data-set-theme");
-      applyPrefs();
+      m.default_theme = b.getAttribute("data-set-theme");
+      applyGlobalTheme();
       openThemeModal(onShellRefresh);
     };
   });
-  document.getElementById("pref-dock").onchange = (e) => {
-    state.prefs.dock = e.target.value;
-    applyPrefs();
-    if (onShellRefresh) onShellRefresh();
+  document.getElementById("pref-motion").onchange = preview;
+  document.getElementById("pref-blur").oninput = () => {
+    document.getElementById("blur-val").textContent = document.getElementById("pref-blur").value;
+    preview();
   };
-  document.getElementById("pref-motion").onchange = (e) => {
-    state.prefs.motion = e.target.value;
-    applyPrefs();
+  document.getElementById("pref-dim").oninput = () => {
+    document.getElementById("dim-val").textContent = document.getElementById("pref-dim").value;
+    preview();
   };
-  document.getElementById("pref-blur").oninput = (e) => {
-    state.prefs.blur = Number(e.target.value);
-    document.getElementById("blur-val").textContent = String(state.prefs.blur);
-    applyPrefs();
-  };
-  document.getElementById("pref-dim").oninput = (e) => {
-    state.prefs.wallpaperDim = Number(e.target.value) / 100;
-    document.getElementById("dim-val").textContent = String(e.target.value);
-    applyPrefs();
-  };
-  document.getElementById("pref-wall").onchange = (e) => {
-    state.prefs.wallpaperUrl = e.target.value.trim();
-    applyPrefs();
-  };
+  document.getElementById("pref-wall").onchange = preview;
+  document.getElementById("pref-particles").onchange = preview;
   document.getElementById("clear-wall-btn").onclick = () => {
-    state.prefs.wallpaperUrl = "";
     document.getElementById("pref-wall").value = "";
-    applyPrefs();
+    preview();
   };
-  document.getElementById("pref-particles").onchange = (e) => {
-    state.prefs.particles = e.target.checked;
-    applyPrefs();
+
+  document.getElementById("theme-save-btn").onclick = async () => {
+    preview();
+    try {
+      await api("/api/admin/settings", {
+        method: "PUT",
+        body: {
+          default_theme: m.default_theme,
+          nebula_motion: m.nebula_motion,
+          nebula_blur: String(m.nebula_blur),
+          nebula_particles: m.nebula_particles ? "1" : "0",
+          nebula_wallpaper_url: m.nebula_wallpaper_url,
+          nebula_wallpaper_dim: String(m.nebula_wallpaper_dim),
+        },
+      });
+      toast("Global Nebula theme saved for all users!");
+      closeModal();
+      if (onShellRefresh) onShellRefresh();
+    } catch (err) {
+      toast(err.message, "err");
+    }
   };
-  document.getElementById("theme-done-btn").onclick = closeModal;
 }
 
 export function openCommandPalette(navigateFn, refreshFn) {
@@ -262,10 +266,10 @@ export function openCommandPalette(navigateFn, refreshFn) {
   const items = [
     { label: "My Servers", hint: "Client Portal", icon: icons.server(15), action: () => navigateFn("servers") },
     { label: "Account, 2FA & API Keys", hint: "Security", icon: icons.key(15), action: () => navigateFn("account") },
-    { label: "Nebula Theme Studio", hint: "Appearance & Dock", icon: icons.palette(15), action: () => openThemeModal(refreshFn) },
   ];
   if (state.user.role === "admin") {
     items.push(
+      { label: "Global Nebula Theme Studio", hint: "Admin Appearance", icon: icons.palette(15), action: () => openThemeModal(refreshFn) },
       { label: "Admin Overview", hint: "Cluster KPIs", icon: icons.activity(15), action: () => navigateFn("admin-overview") },
       { label: "Nodes & Node Linking", hint: "Daemon Hosts & Java", icon: icons.link(15), action: () => navigateFn("admin-nodes") },
       { label: "All Servers", hint: "Provisioning", icon: icons.settings(15), action: () => navigateFn("admin-servers") },
@@ -295,7 +299,7 @@ export function openCommandPalette(navigateFn, refreshFn) {
         <div class="palette-box">
           <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px">
             <span style="color:var(--accent)">${icons.search(16)}</span>
-            <input class="terminal-input" id="palette-input" value="${esc(q)}" placeholder="Jump to server, page, or Nebula Studio..." autofocus style="padding:4px 0" />
+            <input class="terminal-input" id="palette-input" value="${esc(q)}" placeholder="Jump to server or page..." autofocus style="padding:4px 0" />
             <span class="kbd">ESC</span>
           </div>
           <div style="max-height:380px;overflow-y:auto">
