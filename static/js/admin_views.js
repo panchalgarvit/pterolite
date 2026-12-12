@@ -116,7 +116,9 @@ export function renderAdminNodes() {
           const cpu = tel.cpu_percent !== undefined ? `${tel.cpu_percent}%` : "—";
           const ram = tel.memory_total_mb ? `${fmtMb(tel.memory_used_mb)} / ${fmtMb(tel.memory_total_mb)}` : `${fmtMb(n.memory_mb)} cap`;
           const java = tel.java;
-          const javaLabel = java ? (java.installed ? `Ready` : "Missing") : "Unknown";
+          const javaMajor = Number(java?.major || 0);
+          const javaLabel = java ? (java.installed ? `Java ${javaMajor || "?"}` : "Missing") : "Unknown";
+          const javaColor = java?.installed && javaMajor >= 25 ? "var(--success)" : "var(--warning)";
           return `
             <div class="card" style="--stagger:${idx}">
               <div class="flex-between">
@@ -130,7 +132,7 @@ export function renderAdminNodes() {
                 <div><div class="muted">CPU</div><strong>${esc(cpu)}</strong></div>
                 <div><div class="muted">RAM</div><strong>${esc(ram)}</strong></div>
                 <div><div class="muted">Ports</div><strong>${n.allocations_used}/${n.allocations_total}</strong></div>
-                <div><div class="muted">Java</div><strong style="color:${java?.installed ? "var(--success)" : "var(--warning)"}">${esc(javaLabel)}</strong></div>
+                <div><div class="muted">Java</div><strong style="color:${javaColor}">${esc(javaLabel)}</strong></div>
               </div>
               <div class="muted mt-1" style="font-size:12px">
                 OS: ${esc(tel.os || "Not linked yet")} • Servers: ${n.servers_count} • Last seen: ${fmtTime(n.last_seen_at)}
@@ -354,8 +356,8 @@ export function renderAdminSettings() {
   return `
     <div class="card" style="max-width:740px">
       <div class="card-header">
-        <h3 class="card-title">${icons.sliders(16)} Global Panel & Nebula Banner Settings</h3>
-        <button class="btn btn-primary btn-sm" id="open-nebula-studio-btn">${icons.palette(14)} Nebula Theme Studio</button>
+        <h3 class="card-title">${icons.sliders(16)} Global Panel & Banner Settings</h3>
+        <button class="btn btn-primary btn-sm" id="open-nebula-studio-btn">${icons.palette(14)} Theme Studio</button>
       </div>
       <form id="admin-settings-form">
         <div class="grid-2">
@@ -367,7 +369,7 @@ export function renderAdminSettings() {
             <label class="form-label">Default Accent Theme</label>
             <select class="select" id="ps-theme">
               <option value="cyan" ${m.default_theme === "cyan" ? "selected" : ""}>Rainy Cyan</option>
-              <option value="violet" ${m.default_theme === "violet" ? "selected" : ""}>Nebula Violet</option>
+              <option value="violet" ${m.default_theme === "violet" ? "selected" : ""}>Cosmic Violet</option>
               <option value="emerald" ${m.default_theme === "emerald" ? "selected" : ""}>Aurora Mint</option>
               <option value="rose" ${m.default_theme === "rose" ? "selected" : ""}>Crimson Eclipse</option>
               <option value="amber" ${m.default_theme === "amber" ? "selected" : ""}>Solar Amber</option>

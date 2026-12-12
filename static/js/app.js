@@ -1,4 +1,4 @@
-/** Rainy Clouds — Core Router, Split Nebula Auth, Persistent Floating Dock & Account Security. */
+/** Rainy Clouds — Core Router, Split Auth, Persistent Floating Dock & Account Security. */
 
 import {
   api,
@@ -7,6 +7,7 @@ import {
   esc,
   fmtMb,
   fmtTime,
+  initCardSpotlight,
   initGlobalRipple,
   initNebulaCanvas,
   toast,
@@ -45,7 +46,7 @@ async function refreshGlobalMeta() {
   try {
     const meta = await api("/api/panel/meta");
     state.meta = meta;
-    document.title = `${meta.panel_name || "Rainy Clouds"} — Nebula Control Panel`;
+    document.title = `${meta.panel_name || "Rainy Clouds"} — Cloud Control Panel`;
     applyGlobalTheme();
   } catch {
     applyGlobalTheme();
@@ -56,6 +57,7 @@ async function boot() {
   applyGlobalTheme();
   initNebulaCanvas();
   initGlobalRipple();
+  initCardSpotlight();
 
   window.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
@@ -173,7 +175,7 @@ async function loadRouteData() {
 }
 
 // ======================================================================
-// Split-Screen Nebula Auth (with 2FA TOTP Support)
+// Split-Screen Auth (with 2FA TOTP Support)
 // ======================================================================
 function renderAuth() {
   closeConsoleStream();
@@ -187,7 +189,7 @@ function renderAuth() {
       <div class="auth-grid">
         <div class="auth-hero">
           <div>
-            <div class="auth-hero-pill">${icons.sparkles(13)} Nebula Control Environment</div>
+            <div class="auth-hero-pill">${icons.sparkles(13)} Rainy Clouds Environment</div>
             <h1 style="font-size:32px;font-weight:800;margin:18px 0 10px;letter-spacing:-0.03em" class="brand-text-grad">${esc(brandName)}</h1>
             <p class="muted" style="font-size:14px;max-width:340px">
               Ultra-lightweight server & node orchestration with live Modrinth Paper/Fabric installers, real-time console telemetry, automated schedules, and domain proxying.
@@ -406,7 +408,7 @@ function mountPersistentShell() {
         <main class="content" id="page-content"></main>
       </div>
 
-      <nav class="nebula-dock" id="nebula-dock" aria-label="Nebula Floating Dock">
+      <nav class="nebula-dock" id="nebula-dock" aria-label="Floating Dock">
         ${dockBtn("servers", "My Servers", icons.server(18))}
         ${dockBtn("account", "Account & 2FA", icons.key(18))}
         ${
@@ -421,7 +423,7 @@ function mountPersistentShell() {
                ${dockBtn("admin-settings", "Panel Settings", icons.sliders(18))}
                ${dockBtn("admin-activity", "Audit Log", icons.shield(18))}
                <span class="dock-sep"></span>
-               <button class="dock-btn" id="dock-theme-btn" data-tip="Nebula Studio (Global Theme)" aria-label="Nebula Studio">${icons.palette(18)}</button>`
+               <button class="dock-btn" id="dock-theme-btn" data-tip="Theme Studio (Global)" aria-label="Theme Studio">${icons.palette(18)}</button>`
             : `<span class="dock-sep"></span>`
         }
         <button class="dock-btn" id="dock-logout-btn" data-tip="Sign Out" aria-label="Sign Out">${icons.logout(18)}</button>

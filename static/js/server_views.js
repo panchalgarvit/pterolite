@@ -305,17 +305,18 @@ async function checkJavaBanner(s) {
   try {
     const res = await api(`/api/servers/${s.id}/java`);
     state.cache.javaStatus = res.java;
-    if (!res.java?.installed) {
+    const major = Number(res.java?.major || 0);
+    if (!res.java?.installed || major < 25) {
       banner.style.display = "block";
       banner.style.borderColor = "rgba(244,63,94,0.5)";
       banner.style.background = "rgba(244,63,94,0.1)";
       banner.innerHTML = `
         <div class="flex-between">
           <div>
-            <strong>Java runtime not found on node '${esc(s.node_name)}'.</strong>
-            <div class="muted" style="font-size:12px">Minecraft Paper & Fabric require Java 17/21 to boot.</div>
+            <strong>${!res.java?.installed ? `Java runtime not found on node '${esc(s.node_name)}'.` : `Java ${major} detected on node '${esc(s.node_name)}' (Minecraft 26.x requires Java 25+).`}</strong>
+            <div class="muted" style="font-size:12px">Click Fix / Install Java 25 (or Start server to auto-install Temurin Java 25 JRE).</div>
           </div>
-          <button class="btn btn-primary btn-sm" id="banner-install-java">${icons.zap(13)} Fix / Install Java</button>
+          <button class="btn btn-primary btn-sm" id="banner-install-java">${icons.zap(13)} Install Java 25</button>
         </div>
       `;
       document.getElementById("banner-install-java").onclick = () => runJavaFix(s.id);
@@ -328,13 +329,13 @@ async function checkJavaBanner(s) {
 }
 
 async function runJavaFix(serverId) {
-  toast("Checking & installing Java on node (may take ~30s on Linux)...");
+  toast("Installing Eclipse Temurin Java 25 JRE on node (may take ~15-30s)...");
   try {
     const res = await api(`/api/servers/${serverId}/java/install`, { method: "POST" });
     if (res.ok && res.java?.installed) {
-      toast(`Java ready: ${res.java.version}`);
+      toast(`Java ${res.java.major || 25} ready: ${res.java.version}`);
       const banner = document.getElementById("mc-java-banner");
-      if (banner) banner.style.display = "none";
+      if (banner && (res.java.major || 0) >= 25) banner.style.display = "none";
     } else {
       showModal("Java Installation Output", `<pre class="code-block">${esc(res.output || "Install did not complete.")}</pre>`);
     }
@@ -395,7 +396,7 @@ function startConsoleStream(s) {
       appendTerminalLine({
         ts: Math.floor(Date.now() / 1000),
         stream: "daemon",
-        text: "[Rainy Clouds] Connected to live Nebula console stream.",
+        text: "[Rainy Clouds] Connected to live console stream.",
       });
     }
   });

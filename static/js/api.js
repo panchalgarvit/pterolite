@@ -203,6 +203,30 @@ export function initGlobalRipple() {
   });
 }
 
+export function initCardSpotlight() {
+  if (
+    window.matchMedia("(hover: none)").matches ||
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  ) {
+    return;
+  }
+  const selector = ".card, .server-hero, .auth-card, .subnav, .swatch-btn";
+  document.addEventListener(
+    "mousemove",
+    (e) => {
+      const card = e.target.closest(selector);
+      if (!card) return;
+      const r = card.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      const mx = (((e.clientX - r.left) / r.width) * 100).toFixed(2) + "%";
+      const my = (((e.clientY - r.top) / r.height) * 100).toFixed(2) + "%";
+      card.style.setProperty("--mx", mx);
+      card.style.setProperty("--my", my);
+    },
+    { passive: true }
+  );
+}
+
 let particlesEnabled = true;
 export function setParticlesEnabled(flag) {
   particlesEnabled = Boolean(flag);

@@ -714,6 +714,40 @@ class ApiRouter:
             if action in ("start", "restart"):
                 mc_prof = detect_server_mc_profile(srv)
                 jar_name = runtime_payload["env"].get("SERVER_JARFILE", "").strip()
+                if mc_prof["is_minecraft"]:
+                    try:
+                        java_res = call_node(srv, "GET", "/api/java/status", timeout=6.0)
+                        java_info = java_res.get("java") or {}
+                        if not java_info.get("installed") or int(java_info.get("major") or 0) < 25:
+                            self.hub.publish(
+                                srv["uuid"],
+                                "log",
+                                {
+                                    "ts": utc_now(),
+                                    "stream": "daemon",
+                                    "text": f"[Rainy Clouds] Java {java_info.get('major') or 0} detected — auto-installing Eclipse Temurin Java 25 JRE...",
+                                },
+                            )
+                            inst = call_node(srv, "POST", "/api/java/install", {}, timeout=190.0)
+                            self.hub.publish(
+                                srv["uuid"],
+                                "log",
+                                {
+                                    "ts": utc_now(),
+                                    "stream": "daemon",
+                                    "text": f"[Rainy Clouds] {inst.get('output') or 'Java 25 ready.'}",
+                                },
+                            )
+                    except Exception as exc:
+                        self.hub.publish(
+                            srv["uuid"],
+                            "log",
+                            {
+                                "ts": utc_now(),
+                                "stream": "stderr",
+                                "text": f"[Rainy Clouds] Java 25 auto-install warning: {exc}",
+                            },
+                        )
                 if mc_prof["is_minecraft"] and jar_name:
                     try:
                         listed = call_node(srv, "POST", f"/api/servers/{srv['uuid']}/files/list", {"path": "/"})

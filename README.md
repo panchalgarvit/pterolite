@@ -1,11 +1,11 @@
 # Rainy Clouds
 
-A lightweight, zero-dependency Pterodactyl-inspired server & node control panel featuring a **Nebula-inspired glassmorphic animated UI**, written in Python 3 + SQLite + vanilla HTML/CSS/ES6.
+A lightweight, zero-dependency Pterodactyl-inspired server & node control panel featuring a **Rainy Clouds glassmorphic animated UI**, written in Python 3 + SQLite + vanilla HTML/CSS/ES6.
 
 ## Features
 
-- **Nebula Glassmorphic UI & Animations**:
-  - Live HTML5 Canvas rain & starlight particles, drifting nebula gradient orbs, SVG radial gauges, live RAM sparklines, staggered card/row springs, button click ripples, **Command Palette (`Ctrl+K`)**, and an in-panel **Nebula Theme Customizer** (5 color presets, blur slider, motion speed, compact rail).
+- **Glassmorphic UI & Animations**:
+  - Live HTML5 Canvas rain & starlight particles, drifting gradient orbs, cursor-tracking radial spotlight hover glow, SVG radial gauges, live RAM sparklines, staggered card/row springs, button click ripples, **Command Palette (`Ctrl+K`)**, and an admin-controlled **Global Theme Studio** (5 color presets, blur slider, motion speed, custom wallpaper).
 - **Client & Admin Accounts**:
   - Role-based access control (`admin` and `client`), PBKDF2-SHA256 passwords, `HttpOnly` session cookies, and `ptlc_` / `ptla_` API keys.
   - Subuser sharing per server, account suspension, bulk power controls, and global audit logs.

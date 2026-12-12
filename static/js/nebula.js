@@ -1,4 +1,4 @@
-/** Rainy Clouds — Shared State, Admin-Controlled Global Nebula Theme Studio, Modals, and Command Palette. */
+/** Rainy Clouds — Shared State, Admin-Controlled Global Theme Studio, Modals, and Command Palette. */
 
 import { api, esc, setParticlesEnabled, toast } from "/js/api.js";
 import { icons } from "/js/icons.js";
@@ -140,14 +140,14 @@ export function openThemeModal(onShellRefresh) {
   const m = state.meta;
   const presets = [
     { id: "cyan", name: "Rainy Cyan", color: "#38bdf8" },
-    { id: "violet", name: "Nebula Violet", color: "#c084fc" },
+    { id: "violet", name: "Cosmic Violet", color: "#c084fc" },
     { id: "emerald", name: "Aurora Mint", color: "#34d399" },
     { id: "rose", name: "Crimson Eclipse", color: "#fb7185" },
     { id: "amber", name: "Solar Amber", color: "#fbbf24" },
   ];
 
   showModal(
-    `${m.panel_name || "Rainy Clouds"} — Global Nebula Studio (All Users)`,
+    `${m.panel_name || "Rainy Clouds"} — Global Theme Studio (All Users)`,
     `
       <p class="muted" style="margin-top:0;font-size:12.5px">Changes saved here apply globally for all client & admin accounts.</p>
       <div class="form-group">
@@ -251,7 +251,7 @@ export function openThemeModal(onShellRefresh) {
           nebula_wallpaper_dim: String(m.nebula_wallpaper_dim),
         },
       });
-      toast("Global Nebula theme saved for all users!");
+      toast("Global theme saved for all users!");
       closeModal();
       if (onShellRefresh) onShellRefresh();
     } catch (err) {
@@ -269,7 +269,7 @@ export function openCommandPalette(navigateFn, refreshFn) {
   ];
   if (state.user.role === "admin") {
     items.push(
-      { label: "Global Nebula Theme Studio", hint: "Admin Appearance", icon: icons.palette(15), action: () => openThemeModal(refreshFn) },
+      { label: "Global Theme Studio", hint: "Admin Appearance", icon: icons.palette(15), action: () => openThemeModal(refreshFn) },
       { label: "Admin Overview", hint: "Cluster KPIs", icon: icons.activity(15), action: () => navigateFn("admin-overview") },
       { label: "Nodes & Node Linking", hint: "Daemon Hosts & Java", icon: icons.link(15), action: () => navigateFn("admin-nodes") },
       { label: "All Servers", hint: "Provisioning", icon: icons.settings(15), action: () => navigateFn("admin-servers") },

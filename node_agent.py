@@ -15,12 +15,14 @@ import hmac
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import signal
 import socket
 import sqlite3
 import subprocess
+import tarfile
 import threading
 import time
 import urllib.error
@@ -135,9 +137,25 @@ class CpuSampler:
         return None
 
 
-def _detect_java() -> dict[str, Any]:
-    """Locate a working Java runtime and parse its version."""
+def _parse_java_major(ver_line: str) -> int:
+    m = re.search(r'"(\d+)(?:\.(\d+))?', ver_line)
+    if not m:
+        return 0
+    first = int(m.group(1))
+    if first == 1 and m.group(2):
+        return int(m.group(2))
+    return first
+
+
+def _detect_java(volumes_dir: str | None = None) -> dict[str, Any]:
+    """Locate the highest-version working Java runtime and parse its major version."""
     candidates: list[str] = []
+    exe_name = "java.exe" if os.name == "nt" else "java"
+
+    if volumes_dir:
+        candidates.extend(sorted(glob.glob(os.path.join(volumes_dir, "_java", "*", "bin", exe_name)), reverse=True))
+    candidates.extend(sorted(glob.glob(os.path.join("/opt/rainy-java", "*", "bin", exe_name)), reverse=True))
+
     which_java = shutil.which("java")
     if which_java:
         candidates.append(which_java)
@@ -159,6 +177,7 @@ def _detect_java() -> dict[str, Any]:
             candidates.extend(sorted(glob.glob(pat), reverse=True))
 
     seen: set[str] = set()
+    best: dict[str, Any] | None = None
     for cand in candidates:
         real = os.path.realpath(cand)
         if real in seen or not os.path.isfile(real):
@@ -174,55 +193,99 @@ def _detect_java() -> dict[str, Any]:
             if proc.returncode == 0:
                 out = (proc.stderr or proc.stdout or "").strip().splitlines()
                 ver_line = out[0] if out else "Java detected"
-                return {"installed": True, "path": real, "version": ver_line}
+                major = _parse_java_major(ver_line)
+                info = {"installed": True, "path": real, "version": ver_line, "major": major}
+                if best is None or major > best["major"]:
+                    best = info
         except Exception:
             continue
-    return {"installed": False, "path": "", "version": ""}
+    return best if best else {"installed": False, "path": "", "version": "", "major": 0}
 
 
-def _install_java() -> tuple[bool, str]:
-    """Install OpenJDK headless on Linux nodes (apt/dnf/apk)."""
-    existing = _detect_java()
-    if existing["installed"]:
-        return True, f"Java is already installed: {existing['version']} ({existing['path']})"
+def _install_java(volumes_dir: str = "./volumes", target_major: int = 25) -> tuple[bool, str]:
+    """Download and extract Eclipse Temurin Java 25 JRE via Adoptium API."""
+    existing = _detect_java(volumes_dir)
+    if existing["installed"] and existing["major"] >= target_major:
+        return True, f"Java {existing['major']} is already installed: {existing['version']} ({existing['path']})"
 
+    mach = platform.machine().lower()
+    arch = "aarch64" if mach in ("aarch64", "arm64") else "x64"
     if os.name == "nt":
-        return (
-            False,
-            "Automatic Java installation is supported on Linux nodes. On Windows, install Temurin 21 via: winget install EclipseAdoptium.Temurin.21.JRE",
-        )
+        os_name = "windows"
+    elif os.path.isfile("/etc/alpine-release"):
+        os_name = "alpine-linux"
+    else:
+        os_name = "linux"
 
-    env = dict(os.environ)
-    env["DEBIAN_FRONTEND"] = "noninteractive"
+    api_url = (
+        f"https://api.adoptium.net/v3/assets/latest/{target_major}/hotspot"
+        f"?architecture={arch}&image_type=jre&os={os_name}"
+    )
+    try:
+        req = urllib.request.Request(api_url, headers={"User-Agent": "RainyCloudsNodeAgent/2.0"})
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
+            assets = json.loads(resp.read().decode("utf-8"))
+        if not assets:
+            return False, f"No Temurin Java {target_major} JRE asset found for {os_name}/{arch}."
+        pkg = assets[0]["binary"]["package"]
+        dl_url = pkg["link"]
+        pkg_name = pkg["name"]
+    except Exception as exc:
+        return False, f"Adoptium lookup failed: {exc}"
 
-    if shutil.which("apt-get"):
-        cmds = [
-            ["apt-get", "update", "-y"],
-            ["apt-get", "install", "-y", "openjdk-21-jre-headless"],
-        ]
-        fallback = ["apt-get", "install", "-y", "openjdk-17-jre-headless"]
-        try:
-            logs: list[str] = []
-            for c in cmds:
-                r = subprocess.run(c, env=env, capture_output=True, text=True, timeout=180.0)
-                logs.append(r.stdout[-600:] + "\n" + r.stderr[-400:])
-                if r.returncode != 0 and "openjdk-21" in " ".join(c):
-                    r2 = subprocess.run(fallback, env=env, capture_output=True, text=True, timeout=180.0)
-                    logs.append(r2.stdout[-600:] + "\n" + r2.stderr[-400:])
-            after = _detect_java()
-            return after["installed"], "\n".join(logs).strip()
-        except Exception as exc:
-            return False, f"apt-get install failed: {exc}"
+    java_root = os.path.abspath(os.path.join(volumes_dir, "_java"))
+    os.makedirs(java_root, exist_ok=True)
+    archive_path = os.path.join(java_root, pkg_name)
+    extract_tmp = os.path.join(java_root, f"_tmp_{target_major}")
+    target_dir = os.path.join(java_root, f"temurin-{target_major}")
 
-    if shutil.which("dnf"):
-        r = subprocess.run(["dnf", "install", "-y", "java-21-openjdk-headless"], capture_output=True, text=True, timeout=180.0)
-        return _detect_java()["installed"], (r.stdout + r.stderr)[-1000:]
+    try:
+        dl_req = urllib.request.Request(dl_url, headers={"User-Agent": "RainyCloudsNodeAgent/2.0"})
+        with urllib.request.urlopen(dl_req, timeout=180.0) as resp, open(archive_path, "wb") as out_f:
+            shutil.copyfileobj(resp, out_f)
 
-    if shutil.which("apk"):
-        r = subprocess.run(["apk", "add", "--no-cache", "openjdk21-jre-headless"], capture_output=True, text=True, timeout=120.0)
-        return _detect_java()["installed"], (r.stdout + r.stderr)[-1000:]
+        if os.path.isdir(extract_tmp):
+            shutil.rmtree(extract_tmp, ignore_errors=True)
+        os.makedirs(extract_tmp, exist_ok=True)
 
-    return False, "No supported package manager (apt-get, dnf, apk) found to install Java."
+        if pkg_name.endswith(".zip"):
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                zf.extractall(extract_tmp)
+        else:
+            with tarfile.open(archive_path, "r:gz") as tf:
+                tf.extractall(extract_tmp)
+
+        subdirs = [os.path.join(extract_tmp, d) for d in os.listdir(extract_tmp) if os.path.isdir(os.path.join(extract_tmp, d))]
+        src_dir = subdirs[0] if len(subdirs) == 1 else extract_tmp
+
+        if os.path.isdir(target_dir):
+            shutil.rmtree(target_dir, ignore_errors=True)
+        shutil.move(src_dir, target_dir)
+        if os.path.isdir(extract_tmp):
+            shutil.rmtree(extract_tmp, ignore_errors=True)
+        if os.path.isfile(archive_path):
+            os.remove(archive_path)
+
+        exe_name = "java.exe" if os.name == "nt" else "java"
+        java_bin = os.path.join(target_dir, "bin", exe_name)
+        if os.name != "nt" and os.path.isfile(java_bin):
+            os.chmod(java_bin, 0o755)
+        # Also refresh /usr/local/bin/java symlink on Linux if writable so `java` works in shell too
+        if os.name != "nt" and os.path.isfile(java_bin):
+            try:
+                if os.path.islink("/usr/local/bin/java") or not os.path.exists("/usr/local/bin/java"):
+                    if os.path.islink("/usr/local/bin/java"):
+                        os.unlink("/usr/local/bin/java")
+                    os.symlink(java_bin, "/usr/local/bin/java")
+            except Exception:
+                pass
+    except Exception as exc:
+        return False, f"Temurin Java {target_major} install failed: {exc}"
+
+    after = _detect_java(volumes_dir)
+    if after["installed"] and after["major"] >= target_major:
+        return True, f"Installed {after['version']} at {after['path']}"
+    return False, f"Extracted Java {target_major} but verification failed ({after})."
 
 
 # ----------------------------------------------------------------------
@@ -270,10 +333,10 @@ class ManagedServer:
                 args = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] == '"' else a for a in args]
 
             if args and os.path.basename(args[0]).lower() in ("java", "java.exe"):
-                java_info = _detect_java()
+                java_info = _detect_java(self.agent.volumes_dir)
                 if not java_info["installed"]:
                     raise RuntimeError(
-                        "Java is not installed on this node. Use 'Fix / Install Java' in the panel first."
+                        "Java is not installed on this node. Use 'Fix / Install Java 25' in the panel first."
                     )
                 java_bin = os.path.dirname(java_info["path"])
                 child_env["PATH"] = java_bin + os.pathsep + child_env["PATH"]
@@ -611,7 +674,7 @@ class NodeAgent:
             "os": f"{platform.system()} {platform.release()}",
             "hostname": socket.gethostname(),
             "python": platform.python_version(),
-            "java": _detect_java(),
+            "java": _detect_java(self.volumes_dir),
         }
 
     def send_heartbeat(self) -> None:
@@ -730,13 +793,16 @@ class NodeRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/java/status" and method == "GET":
-            self._send_json(200, {"ok": True, "java": _detect_java()})
+            self._send_json(200, {"ok": True, "java": _detect_java(self.server.agent.volumes_dir)})
             return
 
         if path == "/api/java/install" and method == "POST":
-            ok_flag, output = _install_java()
+            ok_flag, output = _install_java(self.server.agent.volumes_dir, target_major=25)
             status_code = 200 if ok_flag else 500
-            self._send_json(status_code, {"ok": ok_flag, "output": output, "java": _detect_java()})
+            self._send_json(
+                status_code,
+                {"ok": ok_flag, "output": output, "java": _detect_java(self.server.agent.volumes_dir)},
+            )
             return
 
         # /api/servers/<uuid>/...
