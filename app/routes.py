@@ -1,0 +1,1738 @@
+"""REST API router for PteroLite (Client, Admin, and Node Link endpoints)."""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import sqlite3
+import uuid
+from typing import Any
+
+from app.auth import (
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    authenticate_node,
+    authenticate_request,
+    create_api_key,
+    create_session,
+    extract_session_token,
+    get_server_access,
+    revoke_session,
+)
+from app.db import (
+    Database,
+    hash_password,
+    log_activity,
+    row_to_dict,
+    utc_now,
+    verify_password,
+)
+from app.dns_utils import generate_domain_configs, is_valid_domain, verify_domain_dns
+from app.node_client import ConsoleHub, NodeClientError, call_node, node_base_url
+
+
+class ApiResponse:
+    """Structured HTTP response returned by route handlers."""
+
+    def __init__(
+        self,
+        status: int = 200,
+        body: Any = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.status = status
+        self.body = body if body is not None else {}
+        self.headers = headers or {}
+
+
+def ok(data: dict[str, Any] | None = None, status: int = 200, headers: dict[str, str] | None = None) -> ApiResponse:
+    payload = {"ok": True}
+    if data:
+        payload.update(data)
+    return ApiResponse(status=status, body=payload, headers=headers)
+
+
+def err(message: str, status: int = 400) -> ApiResponse:
+    return ApiResponse(status=status, body={"ok": False, "error": message})
+
+
+def _sanitize_user(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "username": row["username"],
+        "email": row["email"],
+        "role": row["role"],
+        "suspended": bool(row["suspended"]),
+        "created_at": row["created_at"],
+    }
+
+
+def _sanitize_node(row: dict[str, Any], include_secret: bool = False) -> dict[str, Any]:
+    try:
+        telemetry = json.loads(row.get("telemetry_json") or "{}")
+    except Exception:
+        telemetry = {}
+    data = {
+        "id": row["id"],
+        "uuid": row["uuid"],
+        "name": row["name"],
+        "description": row["description"],
+        "fqdn": row["fqdn"],
+        "scheme": row["scheme"],
+        "daemon_port": row["daemon_port"],
+        "memory_mb": row["memory_mb"],
+        "disk_mb": row["disk_mb"],
+        "cpu_cores": row["cpu_cores"],
+        "token_id": row["token_id"],
+        "status": row["status"],
+        "last_seen_at": row["last_seen_at"],
+        "telemetry": telemetry,
+        "maintenance_mode": bool(row["maintenance_mode"]),
+        "created_at": row["created_at"],
+    }
+    if include_secret:
+        data["token_secret"] = row["token_secret"]
+    return data
+
+
+def _resolve_server_env(srv: dict[str, Any], primary_alloc: dict[str, Any] | None) -> dict[str, str]:
+    try:
+        env = {str(k): str(v) for k, v in json.loads(srv.get("env_json") or "{}").items()}
+    except Exception:
+        env = {}
+    env["SERVER_MEMORY"] = str(srv["memory_mb"])
+    env["SERVER_UUID"] = str(srv["uuid"])
+    if primary_alloc:
+        env["SERVER_IP"] = str(primary_alloc["ip"])
+        env["SERVER_PORT"] = str(primary_alloc["port"])
+    else:
+        env.setdefault("SERVER_IP", "127.0.0.1")
+        env.setdefault("SERVER_PORT", "8080")
+    return env
+
+
+def _render_startup_command(template: str, env: dict[str, str]) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        key = match.group(1)
+        return str(env.get(key, ""))
+
+    return re.sub(r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}", _repl, template).strip()
+
+
+def _fetch_server_bundle(db: Database, srv: dict[str, Any], permissions: list[str]) -> dict[str, Any]:
+    with db.read() as conn:
+        allocs = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, node_id, ip, port, alias, notes FROM allocations WHERE server_id = ? ORDER BY id ASC",
+                (srv["id"],),
+            ).fetchall()
+        ]
+        domains = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM domains WHERE server_id = ? ORDER BY created_at DESC",
+                (srv["id"],),
+            ).fetchall()
+        ]
+    primary_alloc = allocs[0] if allocs else None
+    env_map = _resolve_server_env(srv, primary_alloc)
+    try:
+        stats = json.loads(srv.get("stats_json") or "{}")
+    except Exception:
+        stats = {}
+    try:
+        egg_schema = json.loads(srv.get("env_schema_json") or "[]")
+    except Exception:
+        egg_schema = []
+
+    enriched_domains = []
+    for d in domains:
+        d_copy = dict(d)
+        d_copy["verified"] = bool(d["verified"])
+        d_copy["ssl_enabled"] = bool(d["ssl_enabled"])
+        d_copy["configs"] = generate_domain_configs(d, srv["node_fqdn"])
+        enriched_domains.append(d_copy)
+
+    return {
+        "id": srv["id"],
+        "uuid": srv["uuid"],
+        "name": srv["name"],
+        "description": srv["description"],
+        "owner_id": srv["owner_id"],
+        "owner_username": srv.get("owner_username"),
+        "owner_email": srv.get("owner_email"),
+        "node_id": srv["node_id"],
+        "node_name": srv.get("node_name"),
+        "node_fqdn": srv.get("node_fqdn"),
+        "node_status": srv.get("node_status"),
+        "egg_id": srv["egg_id"],
+        "egg_name": srv.get("egg_name"),
+        "egg_stop_command": srv.get("egg_stop_command", "__SIGINT__"),
+        "env_schema": egg_schema,
+        "memory_mb": srv["memory_mb"],
+        "disk_mb": srv["disk_mb"],
+        "cpu_limit": srv["cpu_limit"],
+        "startup_command": srv["startup_command"],
+        "resolved_startup_command": _render_startup_command(srv["startup_command"], env_map),
+        "env": json.loads(srv.get("env_json") or "{}"),
+        "status": srv["status"],
+        "suspended": bool(srv["suspended"]),
+        "stats": stats,
+        "allocations": allocs,
+        "primary_allocation": primary_alloc,
+        "domains": enriched_domains,
+        "permissions": permissions,
+        "created_at": srv["created_at"],
+    }
+
+
+def _build_node_runtime_payload(db: Database, srv: dict[str, Any]) -> dict[str, Any]:
+    with db.read() as conn:
+        allocs = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, ip, port, alias FROM allocations WHERE server_id = ? ORDER BY id ASC",
+                (srv["id"],),
+            ).fetchall()
+        ]
+    primary_alloc = allocs[0] if allocs else None
+    env = _resolve_server_env(srv, primary_alloc)
+    cmd = _render_startup_command(srv["startup_command"], env)
+    return {
+        "uuid": srv["uuid"],
+        "name": srv["name"],
+        "memory_mb": srv["memory_mb"],
+        "disk_mb": srv["disk_mb"],
+        "cpu_limit": srv["cpu_limit"],
+        "startup_command": cmd,
+        "stop_command": srv.get("egg_stop_command") or "__SIGINT__",
+        "env": env,
+        "allocations": allocs,
+        "egg_name": srv.get("egg_name", ""),
+    }
+
+
+class ApiRouter:
+    """Dispatches `/api/*` requests to Client, Admin, and Node handlers."""
+
+    def __init__(self, db: Database, hub: ConsoleHub) -> None:
+        self.db = db
+        self.hub = hub
+
+    def handle(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, list[str]],
+        headers: Any,
+        body: dict[str, Any],
+        client_ip: str = "",
+        base_url: str = "http://127.0.0.1:8080",
+    ) -> ApiResponse:
+        parts = [p for p in path.split("/") if p]
+        # Expect /api/...
+        if len(parts) < 2 or parts[0] != "api":
+            return err("Not found", 404)
+
+        section = parts[1]
+        subparts = parts[2:]
+
+        if section == "health" and method == "GET":
+            return ok({"status": "ok", "time": utc_now()})
+
+        if section == "auth":
+            return self._handle_auth(method, subparts, headers, body, client_ip)
+
+        if section == "node":
+            return self._handle_node_daemon(method, subparts, headers, body)
+
+        # All remaining endpoints require an authenticated user
+        user = authenticate_request(self.db, headers)
+        if not user:
+            return err("Authentication required", 401)
+
+        if section == "account":
+            return self._handle_account(method, subparts, user, body, client_ip)
+
+        if section == "servers":
+            return self._handle_servers(method, subparts, query, user, body, client_ip)
+
+        if section == "admin":
+            if user["role"] != "admin" or user.get("token_scope") != "admin":
+                return err("Admin privileges required", 403)
+            return self._handle_admin(method, subparts, query, user, body, client_ip, base_url)
+
+        return err("Unknown API endpoint", 404)
+
+    # ------------------------------------------------------------------
+    # Auth & Account
+    # ------------------------------------------------------------------
+    def _handle_auth(
+        self, method: str, parts: list[str], headers: Any, body: dict[str, Any], client_ip: str
+    ) -> ApiResponse:
+        action = parts[0] if parts else ""
+
+        if action == "login" and method == "POST":
+            identifier = str(body.get("identifier") or body.get("username") or body.get("email") or "").strip()
+            password = str(body.get("password") or "")
+            if not identifier or not password:
+                return err("Username/email and password are required", 400)
+
+            with self.db.read() as conn:
+                user = row_to_dict(
+                    conn.execute(
+                        "SELECT * FROM users WHERE username = ? OR email = ?",
+                        (identifier, identifier),
+                    ).fetchone()
+                )
+            if not user or not verify_password(password, user["password_hash"]):
+                return err("Invalid credentials", 401)
+            if user["suspended"]:
+                return err("This account is suspended. Contact an administrator.", 403)
+
+            token = create_session(self.db, user["id"])
+            log_activity(self.db, "auth.login", user_id=user["id"], ip_address=client_ip)
+            cookie = (
+                f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; "
+                f"Max-Age={SESSION_TTL_SECONDS}"
+            )
+            return ok(
+                {"user": _sanitize_user(user), "token": token},
+                headers={"Set-Cookie": cookie},
+            )
+
+        if action == "register" and method == "POST":
+            username = str(body.get("username") or "").strip()
+            email = str(body.get("email") or "").strip().lower()
+            password = str(body.get("password") or "")
+            if not re.match(r"^[a-zA-Z0-9_.-]{3,32}$", username):
+                return err("Username must be 3-32 characters (letters, numbers, _, ., -)", 400)
+            if "@" not in email or "." not in email:
+                return err("Valid email address is required", 400)
+            if len(password) < 6:
+                return err("Password must be at least 6 characters", 400)
+
+            now = utc_now()
+            try:
+                with self.db.write() as conn:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO users (username, email, password_hash, role, suspended, created_at, updated_at)
+                        VALUES (?, ?, ?, 'client', 0, ?, ?)
+                        """,
+                        (username, email, hash_password(password), now, now),
+                    )
+                    user = row_to_dict(
+                        conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+                    )
+            except sqlite3.IntegrityError:
+                return err("Username or email is already registered", 409)
+
+            token = create_session(self.db, user["id"])
+            log_activity(self.db, "auth.register", user_id=user["id"], ip_address=client_ip)
+            cookie = (
+                f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; "
+                f"Max-Age={SESSION_TTL_SECONDS}"
+            )
+            return ok(
+                {"user": _sanitize_user(user), "token": token},
+                status=201,
+                headers={"Set-Cookie": cookie},
+            )
+
+        if action == "logout" and method == "POST":
+            raw_cookie = extract_session_token(headers)
+            auth_hdr = headers.get("Authorization", "")
+            bearer = auth_hdr[7:].strip() if auth_hdr.startswith("Bearer ") else ""
+            revoke_session(self.db, raw_cookie or bearer)
+            return ok(
+                {"logged_out": True},
+                headers={"Set-Cookie": f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0"},
+            )
+
+        if action == "me" and method == "GET":
+            user = authenticate_request(self.db, headers)
+            if not user:
+                return err("Not authenticated", 401)
+            return ok({"user": _sanitize_user(user)})
+
+        return err("Not found", 404)
+
+    def _handle_account(
+        self, method: str, parts: list[str], user: dict[str, Any], body: dict[str, Any], client_ip: str
+    ) -> ApiResponse:
+        action = parts[0] if parts else ""
+
+        if action == "profile" and method == "PUT":
+            username = str(body.get("username") or user["username"]).strip()
+            email = str(body.get("email") or user["email"]).strip().lower()
+            if not re.match(r"^[a-zA-Z0-9_.-]{3,32}$", username):
+                return err("Invalid username format", 400)
+            if "@" not in email or "." not in email:
+                return err("Valid email address is required", 400)
+            try:
+                with self.db.write() as conn:
+                    conn.execute(
+                        "UPDATE users SET username = ?, email = ?, updated_at = ? WHERE id = ?",
+                        (username, email, utc_now(), user["id"]),
+                    )
+                    updated = row_to_dict(
+                        conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+                    )
+            except sqlite3.IntegrityError:
+                return err("Username or email already in use", 409)
+            log_activity(self.db, "account.profile_update", user_id=user["id"], ip_address=client_ip)
+            return ok({"user": _sanitize_user(updated)})
+
+        if action == "password" and method == "PUT":
+            current_pw = str(body.get("current_password") or "")
+            new_pw = str(body.get("new_password") or "")
+            if len(new_pw) < 6:
+                return err("New password must be at least 6 characters", 400)
+            with self.db.read() as conn:
+                row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user["id"],)).fetchone()
+            if not row or not verify_password(current_pw, row["password_hash"]):
+                return err("Current password is incorrect", 403)
+            with self.db.write() as conn:
+                conn.execute(
+                    "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+                    (hash_password(new_pw), utc_now(), user["id"]),
+                )
+            log_activity(self.db, "account.password_change", user_id=user["id"], ip_address=client_ip)
+            return ok({"updated": True})
+
+        if action == "api-keys":
+            if method == "GET":
+                with self.db.read() as conn:
+                    keys = [
+                        dict(r)
+                        for r in conn.execute(
+                            """
+                            SELECT id, name, key_prefix, role_scope, last_used_at, created_at
+                            FROM api_keys WHERE user_id = ? ORDER BY created_at DESC
+                            """,
+                            (user["id"],),
+                        ).fetchall()
+                    ]
+                return ok({"api_keys": keys})
+            if method == "POST":
+                name = str(body.get("name") or "API Key").strip()[:64]
+                requested_scope = str(body.get("role_scope") or "client").strip()
+                scope = "admin" if (requested_scope == "admin" and user["role"] == "admin") else "client"
+                key_row, raw_key = create_api_key(self.db, user["id"], name, scope)
+                log_activity(
+                    self.db,
+                    "account.api_key_create",
+                    user_id=user["id"],
+                    detail={"name": name, "scope": scope},
+                    ip_address=client_ip,
+                )
+                return ok(
+                    {
+                        "api_key": {
+                            "id": key_row["id"],
+                            "name": key_row["name"],
+                            "key_prefix": key_row["key_prefix"],
+                            "role_scope": key_row["role_scope"],
+                            "created_at": key_row["created_at"],
+                        },
+                        "secret": raw_key,
+                    },
+                    status=201,
+                )
+            if method == "DELETE" and len(parts) == 2 and parts[1].isdigit():
+                with self.db.write() as conn:
+                    cur = conn.execute(
+                        "DELETE FROM api_keys WHERE id = ? AND user_id = ?",
+                        (int(parts[1]), user["id"]),
+                    )
+                if cur.rowcount == 0:
+                    return err("API key not found", 404)
+                return ok({"deleted": True})
+
+        return err("Not found", 404)
+
+    # ------------------------------------------------------------------
+    # Client Server Operations
+    # ------------------------------------------------------------------
+    def _handle_servers(
+        self,
+        method: str,
+        parts: list[str],
+        query: dict[str, list[str]],
+        user: dict[str, Any],
+        body: dict[str, Any],
+        client_ip: str,
+    ) -> ApiResponse:
+        if not parts and method == "GET":
+            show_all = query.get("all", ["0"])[0] == "1" and user["role"] == "admin"
+            with self.db.read() as conn:
+                if show_all:
+                    rows = conn.execute(
+                        """
+                        SELECT s.*, n.name AS node_name, n.fqdn AS node_fqdn, n.scheme AS node_scheme,
+                               n.daemon_port AS node_daemon_port, n.status AS node_status,
+                               e.name AS egg_name, e.stop_command AS egg_stop_command, e.env_schema_json,
+                               u.username AS owner_username, u.email AS owner_email
+                        FROM servers s
+                        JOIN nodes n ON n.id = s.node_id
+                        JOIN eggs e ON e.id = s.egg_id
+                        JOIN users u ON u.id = s.owner_id
+                        ORDER BY s.id DESC
+                        """
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT DISTINCT s.*, n.name AS node_name, n.fqdn AS node_fqdn, n.scheme AS node_scheme,
+                               n.daemon_port AS node_daemon_port, n.status AS node_status,
+                               e.name AS egg_name, e.stop_command AS egg_stop_command, e.env_schema_json,
+                               u.username AS owner_username, u.email AS owner_email
+                        FROM servers s
+                        JOIN nodes n ON n.id = s.node_id
+                        JOIN eggs e ON e.id = s.egg_id
+                        JOIN users u ON u.id = s.owner_id
+                        LEFT JOIN server_subusers su ON su.server_id = s.id AND su.user_id = ?
+                        WHERE s.owner_id = ? OR su.user_id = ?
+                        ORDER BY s.id DESC
+                        """,
+                        (user["id"], user["id"], user["id"]),
+                    ).fetchall()
+
+            servers = []
+            for r in rows:
+                srv_dict = dict(r)
+                perms = (
+                    ["console", "power", "files", "startup", "domains", "subusers"]
+                    if srv_dict["owner_id"] == user["id"] or user["role"] == "admin"
+                    else ["console", "power", "files", "startup", "domains"]
+                )
+                servers.append(_fetch_server_bundle(self.db, srv_dict, perms))
+            return ok({"servers": servers})
+
+        server_ident = parts[0]
+        srv, perms = get_server_access(self.db, user, server_ident)
+        if not srv:
+            return err("Server not found or access denied", 404)
+
+        if len(parts) == 1 and method == "GET":
+            return ok({"server": _fetch_server_bundle(self.db, srv, perms)})
+
+        if srv["suspended"] and user["role"] != "admin":
+            return err("Server is suspended by an administrator", 403)
+
+        sub = parts[1]
+
+        if sub == "power" and method == "POST":
+            if "power" not in perms:
+                return err("Missing 'power' permission", 403)
+            action = str(body.get("action") or "").lower()
+            if action not in ("start", "stop", "restart", "kill"):
+                return err("Invalid power action. Must be start, stop, restart, or kill.", 400)
+
+            runtime_payload = _build_node_runtime_payload(self.db, srv)
+            try:
+                res = call_node(
+                    srv,
+                    "POST",
+                    f"/api/servers/{srv['uuid']}/power",
+                    {"action": action, "server": runtime_payload},
+                )
+            except NodeClientError as exc:
+                return err(str(exc), exc.status_code)
+
+            new_status = res.get("status") or (
+                "starting" if action in ("start", "restart") else "stopping" if action == "stop" else "offline"
+            )
+            with self.db.write() as conn:
+                conn.execute(
+                    "UPDATE servers SET status = ?, updated_at = ? WHERE id = ?",
+                    (new_status, utc_now(), srv["id"]),
+                )
+            self.hub.publish(srv["uuid"], "status", {"status": new_status})
+            log_activity(
+                self.db,
+                f"server.power.{action}",
+                user_id=user["id"],
+                server_id=srv["id"],
+                node_id=srv["node_id"],
+                ip_address=client_ip,
+            )
+            return ok({"status": new_status, "node_response": res})
+
+        if sub == "command" and method == "POST":
+            if "console" not in perms:
+                return err("Missing 'console' permission", 403)
+            command = str(body.get("command") or "")
+            if not command.strip():
+                return err("Command cannot be empty", 400)
+            try:
+                res = call_node(
+                    srv,
+                    "POST",
+                    f"/api/servers/{srv['uuid']}/command",
+                    {"command": command},
+                )
+            except NodeClientError as exc:
+                return err(str(exc), exc.status_code)
+            self.hub.publish(
+                srv["uuid"],
+                "log",
+                {"ts": utc_now(), "stream": "stdin", "text": f"> {command}"},
+            )
+            return ok({"sent": True, "node_response": res})
+
+        if sub == "console" and len(parts) == 3 and parts[2] == "history" and method == "GET":
+            return ok({"lines": self.hub.get_history(srv["uuid"]), "status": srv["status"]})
+
+        if sub == "files":
+            if "files" not in perms:
+                return err("Missing 'files' permission", 403)
+            if len(parts) == 2 and method == "GET":
+                rel_path = query.get("path", ["/"])[0]
+                try:
+                    res = call_node(
+                        srv,
+                        "POST",
+                        f"/api/servers/{srv['uuid']}/files/list",
+                        {"path": rel_path},
+                    )
+                except NodeClientError as exc:
+                    return err(str(exc), exc.status_code)
+                return ok(res)
+
+            if len(parts) == 3 and parts[2] == "content":
+                if method == "GET":
+                    rel_path = query.get("path", [""])[0]
+                    try:
+                        res = call_node(
+                            srv,
+                            "POST",
+                            f"/api/servers/{srv['uuid']}/files/read",
+                            {"path": rel_path},
+                        )
+                    except NodeClientError as exc:
+                        return err(str(exc), exc.status_code)
+                    return ok(res)
+                if method == "PUT":
+                    rel_path = str(body.get("path") or "")
+                    content = str(body.get("content") or "")
+                    try:
+                        res = call_node(
+                            srv,
+                            "POST",
+                            f"/api/servers/{srv['uuid']}/files/write",
+                            {"path": rel_path, "content": content},
+                        )
+                    except NodeClientError as exc:
+                        return err(str(exc), exc.status_code)
+                    log_activity(
+                        self.db,
+                        "server.file.write",
+                        user_id=user["id"],
+                        server_id=srv["id"],
+                        detail={"path": rel_path},
+                        ip_address=client_ip,
+                    )
+                    return ok(res)
+
+            if len(parts) == 3 and parts[2] == "action" and method == "POST":
+                action = str(body.get("action") or "")
+                try:
+                    res = call_node(
+                        srv,
+                        "POST",
+                        f"/api/servers/{srv['uuid']}/files/action",
+                        body,
+                    )
+                except NodeClientError as exc:
+                    return err(str(exc), exc.status_code)
+                log_activity(
+                    self.db,
+                    f"server.file.{action}",
+                    user_id=user["id"],
+                    server_id=srv["id"],
+                    detail={"path": body.get("path", "")},
+                    ip_address=client_ip,
+                )
+                return ok(res)
+
+        if sub == "startup" and method == "PUT":
+            if "startup" not in perms:
+                return err("Missing 'startup' permission", 403)
+            startup_cmd = str(body.get("startup_command") or srv["startup_command"]).strip()
+            env_updates = body.get("env")
+            if env_updates is not None and not isinstance(env_updates, dict):
+                return err("'env' must be an object", 400)
+            current_env = json.loads(srv.get("env_json") or "{}")
+            if isinstance(env_updates, dict):
+                for k, v in env_updates.items():
+                    current_env[str(k)] = str(v)
+            with self.db.write() as conn:
+                conn.execute(
+                    "UPDATE servers SET startup_command = ?, env_json = ?, updated_at = ? WHERE id = ?",
+                    (startup_cmd, json.dumps(current_env), utc_now(), srv["id"]),
+                )
+            log_activity(
+                self.db,
+                "server.startup.update",
+                user_id=user["id"],
+                server_id=srv["id"],
+                ip_address=client_ip,
+            )
+            updated_srv, _ = get_server_access(self.db, user, srv["id"])
+            return ok({"server": _fetch_server_bundle(self.db, updated_srv, perms)})
+
+        if sub == "domains":
+            if "domains" not in perms:
+                return err("Missing 'domains' permission", 403)
+            if len(parts) == 2 and method == "GET":
+                with self.db.read() as conn:
+                    doms = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM domains WHERE server_id = ? ORDER BY created_at DESC",
+                            (srv["id"],),
+                        ).fetchall()
+                    ]
+                    base_doms = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM base_domains WHERE enabled = 1 ORDER BY domain ASC"
+                        ).fetchall()
+                    ]
+                for d in doms:
+                    d["verified"] = bool(d["verified"])
+                    d["ssl_enabled"] = bool(d["ssl_enabled"])
+                    d["configs"] = generate_domain_configs(d, srv["node_fqdn"])
+                return ok({"domains": doms, "base_domains": base_doms})
+
+            if len(parts) == 2 and method == "POST":
+                base_domain_id = body.get("base_domain_id")
+                subdomain_label = str(body.get("subdomain") or "").strip().lower()
+                custom_domain = str(body.get("domain_name") or "").strip().lower().rstrip(".")
+                link_type = str(body.get("link_type") or "http_proxy")
+                if link_type not in ("http_proxy", "srv", "cname", "a_record"):
+                    return err("Invalid link_type", 400)
+
+                with self.db.read() as conn:
+                    primary_alloc = conn.execute(
+                        "SELECT * FROM allocations WHERE server_id = ? ORDER BY id ASC LIMIT 1",
+                        (srv["id"],),
+                    ).fetchone()
+                    default_port = primary_alloc["port"] if primary_alloc else 8080
+
+                target_port = int(body.get("target_port") or default_port)
+                is_base_sub = False
+                resolved_base_id = None
+                expected_host = srv["node_fqdn"]
+
+                if base_domain_id:
+                    if not re.match(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$", subdomain_label):
+                        return err("Subdomain must be 1-32 lowercase alphanumeric/hyphen characters", 400)
+                    with self.db.read() as conn:
+                        bd = row_to_dict(
+                            conn.execute(
+                                "SELECT * FROM base_domains WHERE id = ? AND enabled = 1",
+                                (int(base_domain_id),),
+                            ).fetchone()
+                        )
+                    if not bd:
+                        return err("Selected base domain not found or disabled", 404)
+                    full_domain = f"{subdomain_label}.{bd['domain']}".lower()
+                    is_base_sub = True
+                    resolved_base_id = bd["id"]
+                    if bd["target_ip"]:
+                        expected_host = bd["target_ip"]
+                else:
+                    if not is_valid_domain(custom_domain):
+                        return err("Enter a valid domain name (e.g. play.example.com)", 400)
+                    full_domain = custom_domain
+
+                verif_token = f"pterolite-verify={secrets.token_hex(12)}"
+                dns_res = verify_domain_dns(full_domain, expected_host, verif_token, is_base_sub)
+                now = utc_now()
+                try:
+                    with self.db.write() as conn:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO domains (
+                                server_id, domain_name, base_domain_id, link_type, target_port,
+                                verification_token, verified, dns_status, dns_detail, ssl_enabled,
+                                last_checked_at, created_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                srv["id"],
+                                full_domain,
+                                resolved_base_id,
+                                link_type,
+                                target_port,
+                                verif_token,
+                                1 if dns_res["verified"] else 0,
+                                dns_res["dns_status"],
+                                dns_res["dns_detail"],
+                                1 if body.get("ssl_enabled") else 0,
+                                now,
+                                now,
+                            ),
+                        )
+                        dom = row_to_dict(
+                            conn.execute("SELECT * FROM domains WHERE id = ?", (cur.lastrowid,)).fetchone()
+                        )
+                except sqlite3.IntegrityError:
+                    return err(f"Domain '{full_domain}' is already linked to a server", 409)
+
+                dom["verified"] = bool(dom["verified"])
+                dom["ssl_enabled"] = bool(dom["ssl_enabled"])
+                dom["configs"] = generate_domain_configs(dom, srv["node_fqdn"])
+                log_activity(
+                    self.db,
+                    "server.domain.link",
+                    user_id=user["id"],
+                    server_id=srv["id"],
+                    detail={"domain": full_domain, "link_type": link_type},
+                    ip_address=client_ip,
+                )
+                return ok({"domain": dom}, status=201)
+
+            if len(parts) == 4 and parts[2].isdigit() and parts[3] == "verify" and method == "POST":
+                dom_id = int(parts[2])
+                with self.db.read() as conn:
+                    dom = row_to_dict(
+                        conn.execute(
+                            "SELECT * FROM domains WHERE id = ? AND server_id = ?",
+                            (dom_id, srv["id"]),
+                        ).fetchone()
+                    )
+                if not dom:
+                    return err("Domain not found", 404)
+                dns_res = verify_domain_dns(
+                    dom["domain_name"],
+                    srv["node_fqdn"],
+                    dom["verification_token"],
+                    is_base_subdomain=bool(dom["base_domain_id"]),
+                )
+                now = utc_now()
+                with self.db.write() as conn:
+                    conn.execute(
+                        """
+                        UPDATE domains SET verified = ?, dns_status = ?, dns_detail = ?, last_checked_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            1 if dns_res["verified"] else 0,
+                            dns_res["dns_status"],
+                            dns_res["dns_detail"],
+                            now,
+                            dom_id,
+                        ),
+                    )
+                    updated = row_to_dict(conn.execute("SELECT * FROM domains WHERE id = ?", (dom_id,)).fetchone())
+                updated["verified"] = bool(updated["verified"])
+                updated["configs"] = generate_domain_configs(updated, srv["node_fqdn"])
+                return ok({"domain": updated, "dns": dns_res})
+
+            if len(parts) == 3 and parts[2].isdigit() and method == "DELETE":
+                dom_id = int(parts[2])
+                with self.db.write() as conn:
+                    cur = conn.execute(
+                        "DELETE FROM domains WHERE id = ? AND server_id = ?",
+                        (dom_id, srv["id"]),
+                    )
+                if cur.rowcount == 0:
+                    return err("Domain not found", 404)
+                log_activity(
+                    self.db,
+                    "server.domain.unlink",
+                    user_id=user["id"],
+                    server_id=srv["id"],
+                    detail={"domain_id": dom_id},
+                    ip_address=client_ip,
+                )
+                return ok({"deleted": True})
+
+        if sub == "subusers":
+            if "subusers" not in perms:
+                return err("Only the server owner or admin can manage subusers", 403)
+            if len(parts) == 2 and method == "GET":
+                with self.db.read() as conn:
+                    subs = [
+                        dict(r)
+                        for r in conn.execute(
+                            """
+                            SELECT su.id, su.user_id, su.permissions_json, su.created_at,
+                                   u.username, u.email
+                            FROM server_subusers su
+                            JOIN users u ON u.id = su.user_id
+                            WHERE su.server_id = ?
+                            """,
+                            (srv["id"],),
+                        ).fetchall()
+                    ]
+                for s in subs:
+                    s["permissions"] = json.loads(s.pop("permissions_json") or "[]")
+                return ok({"subusers": subs})
+            if len(parts) == 2 and method == "POST":
+                ident = str(body.get("identifier") or "").strip()
+                req_perms = body.get("permissions") or ["console", "power", "files"]
+                with self.db.read() as conn:
+                    target = row_to_dict(
+                        conn.execute(
+                            "SELECT id, username, email FROM users WHERE username = ? OR email = ?",
+                            (ident, ident),
+                        ).fetchone()
+                    )
+                if not target:
+                    return err("User not found", 404)
+                if target["id"] == srv["owner_id"]:
+                    return err("Server owner already has full access", 400)
+                try:
+                    with self.db.write() as conn:
+                        conn.execute(
+                            """
+                            INSERT INTO server_subusers (server_id, user_id, permissions_json, created_at)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (srv["id"], target["id"], json.dumps(req_perms), utc_now()),
+                        )
+                except sqlite3.IntegrityError:
+                    return err("User is already a subuser on this server", 409)
+                return ok({"added": True}, status=201)
+            if len(parts) == 3 and parts[2].isdigit() and method == "DELETE":
+                with self.db.write() as conn:
+                    cur = conn.execute(
+                        "DELETE FROM server_subusers WHERE id = ? AND server_id = ?",
+                        (int(parts[2]), srv["id"]),
+                    )
+                if cur.rowcount == 0:
+                    return err("Subuser not found", 404)
+                return ok({"deleted": True})
+
+        if sub == "activity" and method == "GET":
+            with self.db.read() as conn:
+                logs = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT a.*, u.username
+                        FROM activity_logs a
+                        LEFT JOIN users u ON u.id = a.user_id
+                        WHERE a.server_id = ?
+                        ORDER BY a.created_at DESC LIMIT 50
+                        """,
+                        (srv["id"],),
+                    ).fetchall()
+                ]
+            return ok({"activity": logs})
+
+        return err("Not found", 404)
+
+    # ------------------------------------------------------------------
+    # Admin Panel Routes
+    # ------------------------------------------------------------------
+    def _handle_admin(
+        self,
+        method: str,
+        parts: list[str],
+        query: dict[str, list[str]],
+        user: dict[str, Any],
+        body: dict[str, Any],
+        client_ip: str,
+        base_url: str,
+    ) -> ApiResponse:
+        resource = parts[0] if parts else ""
+
+        if resource == "overview" and method == "GET":
+            with self.db.read() as conn:
+                users_total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+                admins_total = conn.execute("SELECT COUNT(*) FROM users WHERE role = 'admin'").fetchone()[0]
+                nodes_rows = [dict(r) for r in conn.execute("SELECT * FROM nodes").fetchall()]
+                servers_rows = [dict(r) for r in conn.execute("SELECT * FROM servers").fetchall()]
+                domains_total = conn.execute("SELECT COUNT(*) FROM domains").fetchone()[0]
+                allocs_total = conn.execute("SELECT COUNT(*) FROM allocations").fetchone()[0]
+                allocs_used = conn.execute("SELECT COUNT(*) FROM allocations WHERE server_id IS NOT NULL").fetchone()[0]
+                recent = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT a.*, u.username FROM activity_logs a
+                        LEFT JOIN users u ON u.id = a.user_id
+                        ORDER BY a.created_at DESC LIMIT 15
+                        """
+                    ).fetchall()
+                ]
+            return ok(
+                {
+                    "stats": {
+                        "users": users_total,
+                        "admins": admins_total,
+                        "clients": users_total - admins_total,
+                        "nodes_total": len(nodes_rows),
+                        "nodes_online": sum(1 for n in nodes_rows if n["status"] == "online"),
+                        "servers_total": len(servers_rows),
+                        "servers_running": sum(1 for s in servers_rows if s["status"] == "running"),
+                        "domains_total": domains_total,
+                        "allocations_used": allocs_used,
+                        "allocations_total": allocs_total,
+                        "total_memory_mb": sum(n["memory_mb"] for n in nodes_rows),
+                        "allocated_memory_mb": sum(s["memory_mb"] for s in servers_rows),
+                        "total_disk_mb": sum(n["disk_mb"] for n in nodes_rows),
+                        "allocated_disk_mb": sum(s["disk_mb"] for s in servers_rows),
+                    },
+                    "recent_activity": recent,
+                }
+            )
+
+        # ---- Users ----
+        if resource == "users":
+            if len(parts) == 1 and method == "GET":
+                with self.db.read() as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT u.id, u.username, u.email, u.role, u.suspended, u.created_at,
+                               (SELECT COUNT(*) FROM servers s WHERE s.owner_id = u.id) AS server_count
+                        FROM users u ORDER BY u.id DESC
+                        """
+                    ).fetchall()
+                users = []
+                for r in rows:
+                    d = dict(r)
+                    d["suspended"] = bool(d["suspended"])
+                    users.append(d)
+                return ok({"users": users})
+
+            if len(parts) == 1 and method == "POST":
+                username = str(body.get("username") or "").strip()
+                email = str(body.get("email") or "").strip().lower()
+                password = str(body.get("password") or "")
+                role = str(body.get("role") or "client")
+                if role not in ("admin", "client"):
+                    return err("Role must be 'admin' or 'client'", 400)
+                if not re.match(r"^[a-zA-Z0-9_.-]{3,32}$", username):
+                    return err("Invalid username", 400)
+                if "@" not in email:
+                    return err("Valid email required", 400)
+                if len(password) < 6:
+                    return err("Password must be at least 6 characters", 400)
+                now = utc_now()
+                try:
+                    with self.db.write() as conn:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO users (username, email, password_hash, role, suspended, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, 0, ?, ?)
+                            """,
+                            (username, email, hash_password(password), role, now, now),
+                        )
+                        created = row_to_dict(
+                            conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+                        )
+                except sqlite3.IntegrityError:
+                    return err("Username or email already exists", 409)
+                log_activity(
+                    self.db,
+                    "admin.user.create",
+                    user_id=user["id"],
+                    detail={"created_user": username, "role": role},
+                    ip_address=client_ip,
+                )
+                return ok({"user": _sanitize_user(created)}, status=201)
+
+            if len(parts) == 2 and parts[1].isdigit():
+                uid = int(parts[1])
+                if method == "PUT":
+                    with self.db.read() as conn:
+                        target = row_to_dict(conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone())
+                    if not target:
+                        return err("User not found", 404)
+                    new_role = str(body.get("role") or target["role"])
+                    if new_role not in ("admin", "client"):
+                        return err("Invalid role", 400)
+                    if uid == user["id"] and new_role != "admin":
+                        return err("Cannot demote your own admin account", 400)
+                    suspended = 1 if body.get("suspended", target["suspended"]) else 0
+                    if uid == user["id"] and suspended:
+                        return err("Cannot suspend yourself", 400)
+                    username = str(body.get("username") or target["username"]).strip()
+                    email = str(body.get("email") or target["email"]).strip().lower()
+                    new_pw = str(body.get("password") or "")
+                    pw_hash = hash_password(new_pw) if new_pw else target["password_hash"]
+                    try:
+                        with self.db.write() as conn:
+                            conn.execute(
+                                """
+                                UPDATE users SET username = ?, email = ?, role = ?, suspended = ?,
+                                                 password_hash = ?, updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (username, email, new_role, suspended, pw_hash, utc_now(), uid),
+                            )
+                            updated = row_to_dict(conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone())
+                    except sqlite3.IntegrityError:
+                        return err("Username or email conflict", 409)
+                    log_activity(
+                        self.db,
+                        "admin.user.update",
+                        user_id=user["id"],
+                        detail={"target_id": uid, "role": new_role, "suspended": bool(suspended)},
+                        ip_address=client_ip,
+                    )
+                    return ok({"user": _sanitize_user(updated)})
+
+                if method == "DELETE":
+                    if uid == user["id"]:
+                        return err("Cannot delete your own account", 400)
+                    with self.db.write() as conn:
+                        cur = conn.execute("DELETE FROM users WHERE id = ?", (uid,))
+                    if cur.rowcount == 0:
+                        return err("User not found", 404)
+                    log_activity(
+                        self.db,
+                        "admin.user.delete",
+                        user_id=user["id"],
+                        detail={"deleted_user_id": uid},
+                        ip_address=client_ip,
+                    )
+                    return ok({"deleted": True})
+
+        # ---- Nodes & Node Linking ----
+        if resource == "nodes":
+            if len(parts) == 1 and method == "GET":
+                with self.db.read() as conn:
+                    rows = conn.execute("SELECT * FROM nodes ORDER BY id ASC").fetchall()
+                    alloc_counts = {
+                        r["node_id"]: (r["total"], r["used"])
+                        for r in conn.execute(
+                            """
+                            SELECT node_id, COUNT(*) AS total,
+                                   SUM(CASE WHEN server_id IS NOT NULL THEN 1 ELSE 0 END) AS used
+                            FROM allocations GROUP BY node_id
+                            """
+                        ).fetchall()
+                    }
+                    srv_counts = {
+                        r["node_id"]: r["cnt"]
+                        for r in conn.execute(
+                            "SELECT node_id, COUNT(*) AS cnt FROM servers GROUP BY node_id"
+                        ).fetchall()
+                    }
+                nodes = []
+                for r in rows:
+                    n = _sanitize_node(dict(r))
+                    tot, used = alloc_counts.get(n["id"], (0, 0))
+                    n["allocations_total"] = tot
+                    n["allocations_used"] = used or 0
+                    n["servers_count"] = srv_counts.get(n["id"], 0)
+                    nodes.append(n)
+                return ok({"nodes": nodes})
+
+            if len(parts) == 1 and method == "POST":
+                name = str(body.get("name") or "").strip()
+                fqdn = str(body.get("fqdn") or "").strip()
+                if not name or not fqdn:
+                    return err("Node name and FQDN/IP are required", 400)
+                scheme = str(body.get("scheme") or "http")
+                if scheme not in ("http", "https"):
+                    return err("Scheme must be http or https", 400)
+                daemon_port = int(body.get("daemon_port") or 8085)
+                memory_mb = int(body.get("memory_mb") or 8192)
+                disk_mb = int(body.get("disk_mb") or 51200)
+                cpu_cores = int(body.get("cpu_cores") or 4)
+                desc = str(body.get("description") or "").strip()
+
+                node_uuid = str(uuid.uuid4())
+                token_id = secrets.token_hex(8)
+                token_secret = secrets.token_urlsafe(32)
+                now = utc_now()
+                try:
+                    with self.db.write() as conn:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO nodes (
+                                uuid, name, description, fqdn, scheme, daemon_port,
+                                memory_mb, disk_mb, cpu_cores, token_id, token_secret,
+                                status, created_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                            """,
+                            (
+                                node_uuid, name, desc, fqdn, scheme, daemon_port,
+                                memory_mb, disk_mb, cpu_cores, token_id, token_secret, now,
+                            ),
+                        )
+                        node_row = row_to_dict(
+                            conn.execute("SELECT * FROM nodes WHERE id = ?", (cur.lastrowid,)).fetchone()
+                        )
+                except sqlite3.IntegrityError:
+                    return err("A node with that name already exists", 409)
+
+                log_activity(
+                    self.db,
+                    "admin.node.create",
+                    user_id=user["id"],
+                    node_id=node_row["id"],
+                    detail={"name": name, "fqdn": fqdn},
+                    ip_address=client_ip,
+                )
+                return ok(
+                    {
+                        "node": _sanitize_node(node_row, include_secret=True),
+                        "link": self._build_node_link_bundle(node_row, base_url),
+                    },
+                    status=201,
+                )
+
+            if len(parts) >= 2 and parts[1].isdigit():
+                nid = int(parts[1])
+                with self.db.read() as conn:
+                    node_row = row_to_dict(conn.execute("SELECT * FROM nodes WHERE id = ?", (nid,)).fetchone())
+                if not node_row:
+                    return err("Node not found", 404)
+
+                if len(parts) == 2 and method == "PUT":
+                    name = str(body.get("name") or node_row["name"]).strip()
+                    fqdn = str(body.get("fqdn") or node_row["fqdn"]).strip()
+                    scheme = str(body.get("scheme") or node_row["scheme"])
+                    daemon_port = int(body.get("daemon_port") or node_row["daemon_port"])
+                    memory_mb = int(body.get("memory_mb") or node_row["memory_mb"])
+                    disk_mb = int(body.get("disk_mb") or node_row["disk_mb"])
+                    cpu_cores = int(body.get("cpu_cores") or node_row["cpu_cores"])
+                    desc = str(body.get("description") if "description" in body else node_row["description"])
+                    maint = 1 if body.get("maintenance_mode", node_row["maintenance_mode"]) else 0
+                    try:
+                        with self.db.write() as conn:
+                            conn.execute(
+                                """
+                                UPDATE nodes SET name=?, description=?, fqdn=?, scheme=?, daemon_port=?,
+                                                 memory_mb=?, disk_mb=?, cpu_cores=?, maintenance_mode=?
+                                WHERE id=?
+                                """,
+                                (name, desc, fqdn, scheme, daemon_port, memory_mb, disk_mb, cpu_cores, maint, nid),
+                            )
+                            updated = row_to_dict(conn.execute("SELECT * FROM nodes WHERE id = ?", (nid,)).fetchone())
+                    except sqlite3.IntegrityError:
+                        return err("Node name already exists", 409)
+                    return ok({"node": _sanitize_node(updated)})
+
+                if len(parts) == 2 and method == "DELETE":
+                    with self.db.read() as conn:
+                        srv_cnt = conn.execute(
+                            "SELECT COUNT(*) FROM servers WHERE node_id = ?", (nid,)
+                        ).fetchone()[0]
+                    if srv_cnt > 0:
+                        return err("Cannot delete a node that still hosts servers. Delete or move servers first.", 409)
+                    with self.db.write() as conn:
+                        conn.execute("DELETE FROM nodes WHERE id = ?", (nid,))
+                    log_activity(
+                        self.db,
+                        "admin.node.delete",
+                        user_id=user["id"],
+                        detail={"node_id": nid, "name": node_row["name"]},
+                        ip_address=client_ip,
+                    )
+                    return ok({"deleted": True})
+
+                if len(parts) == 3 and parts[2] == "link-info" and method == "GET":
+                    return ok(
+                        {
+                            "node": _sanitize_node(node_row, include_secret=True),
+                            "link": self._build_node_link_bundle(node_row, base_url),
+                        }
+                    )
+
+                if len(parts) == 3 and parts[2] == "regenerate-token" and method == "POST":
+                    new_token_id = secrets.token_hex(8)
+                    new_secret = secrets.token_urlsafe(32)
+                    with self.db.write() as conn:
+                        conn.execute(
+                            "UPDATE nodes SET token_id = ?, token_secret = ?, status = 'pending' WHERE id = ?",
+                            (new_token_id, new_secret, nid),
+                        )
+                        updated = row_to_dict(conn.execute("SELECT * FROM nodes WHERE id = ?", (nid,)).fetchone())
+                    return ok(
+                        {
+                            "node": _sanitize_node(updated, include_secret=True),
+                            "link": self._build_node_link_bundle(updated, base_url),
+                        }
+                    )
+
+                if len(parts) == 3 and parts[2] == "ping" and method == "POST":
+                    try:
+                        res = call_node(node_row, "GET", "/api/health", timeout=4.0)
+                    except NodeClientError as exc:
+                        with self.db.write() as conn:
+                            conn.execute("UPDATE nodes SET status = 'offline' WHERE id = ?", (nid,))
+                        return err(str(exc), exc.status_code)
+                    with self.db.write() as conn:
+                        conn.execute(
+                            "UPDATE nodes SET status = 'online', last_seen_at = ? WHERE id = ?",
+                            (utc_now(), nid),
+                        )
+                    return ok({"reachable": True, "health": res})
+
+                if len(parts) >= 3 and parts[2] == "allocations":
+                    if len(parts) == 3 and method == "GET":
+                        with self.db.read() as conn:
+                            allocs = [
+                                dict(r)
+                                for r in conn.execute(
+                                    """
+                                    SELECT a.*, s.name AS server_name, s.uuid AS server_uuid
+                                    FROM allocations a
+                                    LEFT JOIN servers s ON s.id = a.server_id
+                                    WHERE a.node_id = ?
+                                    ORDER BY a.port ASC
+                                    """,
+                                    (nid,),
+                                ).fetchall()
+                            ]
+                        return ok({"allocations": allocs})
+
+                    if len(parts) == 3 and method == "POST":
+                        ip = str(body.get("ip") or "0.0.0.0").strip()
+                        alias = str(body.get("alias") or "").strip()
+                        notes = str(body.get("notes") or "").strip()
+                        port_spec = str(body.get("ports") or body.get("port") or "").strip()
+                        ports_to_add: list[int] = []
+                        if "-" in port_spec:
+                            try:
+                                start_p, end_p = [int(x.strip()) for x in port_spec.split("-", 1)]
+                                if start_p < 1 or end_p > 65535 or end_p < start_p or (end_p - start_p) > 200:
+                                    return err("Port range invalid or exceeds 200 ports", 400)
+                                ports_to_add = list(range(start_p, end_p + 1))
+                            except ValueError:
+                                return err("Invalid port range format (use e.g. 25565-25570)", 400)
+                        else:
+                            try:
+                                p = int(port_spec)
+                                if p < 1 or p > 65535:
+                                    return err("Port must be 1-65535", 400)
+                                ports_to_add = [p]
+                            except ValueError:
+                                return err("Valid port number or range required", 400)
+
+                        added = 0
+                        now = utc_now()
+                        with self.db.write() as conn:
+                            for p in ports_to_add:
+                                try:
+                                    conn.execute(
+                                        """
+                                        INSERT INTO allocations (node_id, ip, port, alias, notes, created_at)
+                                        VALUES (?, ?, ?, ?, ?, ?)
+                                        """,
+                                        (nid, ip, p, alias, notes, now),
+                                    )
+                                    added += 1
+                                except sqlite3.IntegrityError:
+                                    pass
+                        return ok({"added": added}, status=201)
+
+                    if len(parts) == 4 and parts[3].isdigit() and method == "DELETE":
+                        aid = int(parts[3])
+                        with self.db.read() as conn:
+                            alloc = row_to_dict(
+                                conn.execute(
+                                    "SELECT * FROM allocations WHERE id = ? AND node_id = ?",
+                                    (aid, nid),
+                                ).fetchone()
+                            )
+                        if not alloc:
+                            return err("Allocation not found", 404)
+                        if alloc["server_id"] is not None:
+                            return err("Cannot delete an assigned allocation", 409)
+                        with self.db.write() as conn:
+                            conn.execute("DELETE FROM allocations WHERE id = ?", (aid,))
+                        return ok({"deleted": True})
+
+        # ---- Eggs ----
+        if resource == "eggs":
+            if len(parts) == 1 and method == "GET":
+                with self.db.read() as conn:
+                    eggs = [dict(r) for r in conn.execute("SELECT * FROM eggs ORDER BY id ASC").fetchall()]
+                for e in eggs:
+                    e["env_schema"] = json.loads(e.pop("env_schema_json") or "[]")
+                return ok({"eggs": eggs})
+
+            if len(parts) == 1 and method == "POST":
+                name = str(body.get("name") or "").strip()
+                startup_cmd = str(body.get("startup_command") or "").strip()
+                if not name or not startup_cmd:
+                    return err("Egg name and startup_command are required", 400)
+                category = str(body.get("category") or "Generic").strip()
+                desc = str(body.get("description") or "").strip()
+                stop_cmd = str(body.get("stop_command") or "__SIGINT__").strip()
+                default_port = int(body.get("default_port") or 8080)
+                env_schema = body.get("env_schema") or []
+                try:
+                    with self.db.write() as conn:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO eggs (name, category, description, startup_command, stop_command, default_port, env_schema_json, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (name, category, desc, startup_cmd, stop_cmd, default_port, json.dumps(env_schema), utc_now()),
+                        )
+                        egg = dict(conn.execute("SELECT * FROM eggs WHERE id = ?", (cur.lastrowid,)).fetchone())
+                except sqlite3.IntegrityError:
+                    return err("An egg with this name already exists", 409)
+                egg["env_schema"] = json.loads(egg.pop("env_schema_json") or "[]")
+                return ok({"egg": egg}, status=201)
+
+            if len(parts) == 2 and parts[1].isdigit() and method == "DELETE":
+                eid = int(parts[1])
+                with self.db.read() as conn:
+                    used = conn.execute("SELECT COUNT(*) FROM servers WHERE egg_id = ?", (eid,)).fetchone()[0]
+                if used > 0:
+                    return err("Egg is in use by existing servers", 409)
+                with self.db.write() as conn:
+                    cur = conn.execute("DELETE FROM eggs WHERE id = ?", (eid,))
+                if cur.rowcount == 0:
+                    return err("Egg not found", 404)
+                return ok({"deleted": True})
+
+        # ---- Servers (Admin CRUD) ----
+        if resource == "servers":
+            if len(parts) == 1 and method == "GET":
+                with self.db.read() as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT s.*, n.name AS node_name, n.fqdn AS node_fqdn, n.scheme AS node_scheme,
+                               n.daemon_port AS node_daemon_port, n.status AS node_status,
+                               e.name AS egg_name, e.stop_command AS egg_stop_command, e.env_schema_json,
+                               u.username AS owner_username, u.email AS owner_email
+                        FROM servers s
+                        JOIN nodes n ON n.id = s.node_id
+                        JOIN eggs e ON e.id = s.egg_id
+                        JOIN users u ON u.id = s.owner_id
+                        ORDER BY s.id DESC
+                        """
+                    ).fetchall()
+                servers = [_fetch_server_bundle(self.db, dict(r), ["admin"]) for r in rows]
+                return ok({"servers": servers})
+
+            if len(parts) == 1 and method == "POST":
+                name = str(body.get("name") or "").strip()
+                owner_id = body.get("owner_id")
+                node_id = body.get("node_id")
+                egg_id = body.get("egg_id")
+                allocation_id = body.get("allocation_id")
+                if not name or not owner_id or not node_id or not egg_id:
+                    return err("name, owner_id, node_id, and egg_id are required", 400)
+
+                memory_mb = int(body.get("memory_mb") or 512)
+                disk_mb = int(body.get("disk_mb") or 2048)
+                cpu_limit = int(body.get("cpu_limit") or 100)
+                desc = str(body.get("description") or "").strip()
+
+                with self.db.read() as conn:
+                    owner = conn.execute("SELECT id FROM users WHERE id = ?", (int(owner_id),)).fetchone()
+                    node = conn.execute("SELECT id FROM nodes WHERE id = ?", (int(node_id),)).fetchone()
+                    egg = row_to_dict(conn.execute("SELECT * FROM eggs WHERE id = ?", (int(egg_id),)).fetchone())
+                    if not owner or not node or not egg:
+                        return err("Invalid owner_id, node_id, or egg_id", 400)
+                    if allocation_id:
+                        alloc = conn.execute(
+                            "SELECT id, server_id FROM allocations WHERE id = ? AND node_id = ?",
+                            (int(allocation_id), int(node_id)),
+                        ).fetchone()
+                        if not alloc:
+                            return err("Allocation does not belong to selected node", 400)
+                        if alloc["server_id"] is not None:
+                            return err("Selected allocation is already in use", 409)
+                    else:
+                        alloc = conn.execute(
+                            "SELECT id FROM allocations WHERE node_id = ? AND server_id IS NULL ORDER BY port ASC LIMIT 1",
+                            (int(node_id),),
+                        ).fetchone()
+
+                startup_cmd = str(body.get("startup_command") or egg["startup_command"]).strip()
+                default_env = {
+                    item["env_var"]: item["default_value"]
+                    for item in json.loads(egg["env_schema_json"] or "[]")
+                }
+                if isinstance(body.get("env"), dict):
+                    for k, v in body["env"].items():
+                        default_env[str(k)] = str(v)
+
+                srv_uuid = str(uuid.uuid4())
+                now = utc_now()
+                with self.db.write() as conn:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO servers (
+                            uuid, name, description, owner_id, node_id, egg_id,
+                            memory_mb, disk_mb, cpu_limit, startup_command, env_json,
+                            status, suspended, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'offline', 0, ?, ?)
+                        """,
+                        (
+                            srv_uuid, name, desc, int(owner_id), int(node_id), int(egg_id),
+                            memory_mb, disk_mb, cpu_limit, startup_cmd, json.dumps(default_env), now, now,
+                        ),
+                    )
+                    srv_id = cur.lastrowid
+                    if alloc:
+                        conn.execute(
+                            "UPDATE allocations SET server_id = ? WHERE id = ?",
+                            (srv_id, alloc["id"]),
+                        )
+
+                created_srv, _ = get_server_access(self.db, user, srv_id)
+                log_activity(
+                    self.db,
+                    "admin.server.create",
+                    user_id=user["id"],
+                    server_id=srv_id,
+                    node_id=int(node_id),
+                    detail={"name": name, "owner_id": int(owner_id)},
+                    ip_address=client_ip,
+                )
+                return ok({"server": _fetch_server_bundle(self.db, created_srv, ["admin"])}, status=201)
+
+            if len(parts) >= 2 and parts[1].isdigit():
+                sid = int(parts[1])
+                srv, _ = get_server_access(self.db, user, sid)
+                if not srv:
+                    return err("Server not found", 404)
+
+                if len(parts) == 2 and method == "PUT":
+                    name = str(body.get("name") or srv["name"]).strip()
+                    desc = str(body.get("description") if "description" in body else srv["description"])
+                    owner_id = int(body.get("owner_id") or srv["owner_id"])
+                    memory_mb = int(body.get("memory_mb") or srv["memory_mb"])
+                    disk_mb = int(body.get("disk_mb") or srv["disk_mb"])
+                    cpu_limit = int(body.get("cpu_limit") or srv["cpu_limit"])
+                    suspended = 1 if body.get("suspended", srv["suspended"]) else 0
+                    with self.db.write() as conn:
+                        conn.execute(
+                            """
+                            UPDATE servers SET name=?, description=?, owner_id=?, memory_mb=?,
+                                               disk_mb=?, cpu_limit=?, suspended=?, updated_at=?
+                            WHERE id=?
+                            """,
+                            (name, desc, owner_id, memory_mb, disk_mb, cpu_limit, suspended, utc_now(), sid),
+                        )
+                    updated_srv, _ = get_server_access(self.db, user, sid)
+                    return ok({"server": _fetch_server_bundle(self.db, updated_srv, ["admin"])})
+
+                if len(parts) == 3 and parts[2] == "suspend" and method == "POST":
+                    susp = 1 if body.get("suspended", True) else 0
+                    with self.db.write() as conn:
+                        conn.execute(
+                            "UPDATE servers SET suspended = ?, updated_at = ? WHERE id = ?",
+                            (susp, utc_now(), sid),
+                        )
+                    log_activity(
+                        self.db,
+                        "admin.server.suspend" if susp else "admin.server.unsuspend",
+                        user_id=user["id"],
+                        server_id=sid,
+                        ip_address=client_ip,
+                    )
+                    return ok({"suspended": bool(susp)})
+
+                if len(parts) == 2 and method == "DELETE":
+                    # Best-effort stop/cleanup on node before deleting
+                    try:
+                        call_node(srv, "DELETE", f"/api/servers/{srv['uuid']}", timeout=4.0)
+                    except NodeClientError:
+                        pass
+                    with self.db.write() as conn:
+                        conn.execute("UPDATE allocations SET server_id = NULL WHERE server_id = ?", (sid,))
+                        conn.execute("DELETE FROM servers WHERE id = ?", (sid,))
+                    log_activity(
+                        self.db,
+                        "admin.server.delete",
+                        user_id=user["id"],
+                        detail={"server_id": sid, "name": srv["name"]},
+                        ip_address=client_ip,
+                    )
+                    return ok({"deleted": True})
+
+        # ---- Domains & Base Domains ----
+        if resource == "domains":
+            if len(parts) == 1 and method == "GET":
+                with self.db.read() as conn:
+                    base_doms = [
+                        dict(r)
+                        for r in conn.execute("SELECT * FROM base_domains ORDER BY id DESC").fetchall()
+                    ]
+                    doms = [
+                        dict(r)
+                        for r in conn.execute(
+                            """
+                            SELECT d.*, s.name AS server_name, s.uuid AS server_uuid,
+                                   n.fqdn AS node_fqdn, u.username AS owner_username
+                            FROM domains d
+                            JOIN servers s ON s.id = d.server_id
+                            JOIN nodes n ON n.id = s.node_id
+                            JOIN users u ON u.id = s.owner_id
+                            ORDER BY d.created_at DESC
+                            """
+                        ).fetchall()
+                    ]
+                for b in base_doms:
+                    b["enabled"] = bool(b["enabled"])
+                for d in doms:
+                    d["verified"] = bool(d["verified"])
+                    d["ssl_enabled"] = bool(d["ssl_enabled"])
+                    d["configs"] = generate_domain_configs(d, d["node_fqdn"])
+                return ok({"base_domains": base_doms, "domains": doms})
+
+            if len(parts) == 2 and parts[1].isdigit() and method == "DELETE":
+                with self.db.write() as conn:
+                    cur = conn.execute("DELETE FROM domains WHERE id = ?", (int(parts[1]),))
+                if cur.rowcount == 0:
+                    return err("Domain not found", 404)
+                return ok({"deleted": True})
+
+        if resource == "base-domains":
+            if len(parts) == 1 and method == "POST":
+                domain = str(body.get("domain") or "").strip().lower().rstrip(".")
+                target_ip = str(body.get("target_ip") or "").strip()
+                record_type = str(body.get("record_type") or "A").upper()
+                if not is_valid_domain(domain):
+                    return err("Invalid base domain name", 400)
+                if record_type not in ("A", "CNAME", "SRV"):
+                    return err("record_type must be A, CNAME, or SRV", 400)
+                try:
+                    with self.db.write() as conn:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO base_domains (domain, target_ip, record_type, srv_service, enabled, created_at)
+                            VALUES (?, ?, ?, ?, 1, ?)
+                            """,
+                            (
+                                domain,
+                                target_ip,
+                                record_type,
+                                str(body.get("srv_service") or "_minecraft._tcp"),
+                                utc_now(),
+                            ),
+                        )
+                        bd = dict(
+                            conn.execute("SELECT * FROM base_domains WHERE id = ?", (cur.lastrowid,)).fetchone()
+                        )
+                except sqlite3.IntegrityError:
+                    return err("Base domain already exists", 409)
+                bd["enabled"] = bool(bd["enabled"])
+                return ok({"base_domain": bd}, status=201)
+
+            if len(parts) == 2 and parts[1].isdigit() and method == "DELETE":
+                with self.db.write() as conn:
+                    cur = conn.execute("DELETE FROM base_domains WHERE id = ?", (int(parts[1]),))
+                if cur.rowcount == 0:
+                    return err("Base domain not found", 404)
+                return ok({"deleted": True})
+
+        if resource == "activity" and method == "GET":
+            with self.db.read() as conn:
+                logs = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT a.*, u.username FROM activity_logs a
+                        LEFT JOIN users u ON u.id = a.user_id
+                        ORDER BY a.created_at DESC LIMIT 100
+                        """
+                    ).fetchall()
+                ]
+            return ok({"activity": logs})
+
+        return err("Not found", 404)
+
+    def _build_node_link_bundle(self, node_row: dict[str, Any], base_url: str) -> dict[str, Any]:
+        config = {
+            "panel_url": base_url.rstrip("/"),
+            "node_uuid": node_row["uuid"],
+            "node_name": node_row["name"],
+            "token_id": node_row["token_id"],
+            "token_secret": node_row["token_secret"],
+            "listen_host": "0.0.0.0",
+            "listen_port": node_row["daemon_port"],
+            "volumes_dir": "./volumes",
+        }
+        cli_cmd = (
+            f"py node_agent.py --link {base_url.rstrip('/')} "
+            f"--node-id {node_row['token_id']} "
+            f"--token {node_row['token_secret']} "
+            f"--port {node_row['daemon_port']}"
+        )
+        return {
+            "config_json": config,
+            "cli_command": cli_cmd,
+            "daemon_url": node_base_url(node_row),
+        }
+
+    # ------------------------------------------------------------------
+    # Node Daemon Link Endpoints (/api/node/*)
+    # ------------------------------------------------------------------
+    def _handle_node_daemon(
+        self, method: str, parts: list[str], headers: Any, body: dict[str, Any]
+    ) -> ApiResponse:
+        node = authenticate_node(self.db, headers)
+        if not node:
+            return err("Invalid node credentials", 401)
+
+        action = parts[0] if parts else ""
+
+        if action == "config" and method == "GET":
+            with self.db.read() as conn:
+                srvs = conn.execute(
+                    """
+                    SELECT s.*, e.name AS egg_name, e.stop_command AS egg_stop_command
+                    FROM servers s
+                    JOIN eggs e ON e.id = s.egg_id
+                    WHERE s.node_id = ?
+                    """,
+                    (node["id"],),
+                ).fetchall()
+            runtime_servers = [_build_node_runtime_payload(self.db, dict(s)) for s in srvs]
+            with self.db.write() as conn:
+                conn.execute(
+                    "UPDATE nodes SET status = 'online', last_seen_at = ? WHERE id = ?",
+                    (utc_now(), node["id"]),
+                )
+            return ok(
+                {
+                    "node": _sanitize_node(node),
+                    "servers": runtime_servers,
+                }
+            )
+
+        if action == "heartbeat" and method == "POST":
+            telemetry = body.get("telemetry") or {}
+            server_states = body.get("servers") or {}
+            now = utc_now()
+            with self.db.write() as conn:
+                conn.execute(
+                    "UPDATE nodes SET status = 'online', last_seen_at = ?, telemetry_json = ? WHERE id = ?",
+                    (now, json.dumps(telemetry), node["id"]),
+                )
+                for srv_uuid, info in server_states.items():
+                    status = str(info.get("status") or "offline")
+                    stats_json = json.dumps(info.get("stats") or {})
+                    conn.execute(
+                        "UPDATE servers SET status = ?, stats_json = ?, updated_at = ? WHERE uuid = ? AND node_id = ?",
+                        (status, stats_json, now, str(srv_uuid), node["id"]),
+                    )
+            for srv_uuid, info in server_states.items():
+                self.hub.publish(str(srv_uuid), "stats", info)
+            return ok({"ack": True, "time": now})
+
+        if action == "logs" and method == "POST":
+            srv_uuid = str(body.get("server_uuid") or "")
+            lines = body.get("lines") or []
+            if not srv_uuid:
+                return err("server_uuid required", 400)
+            for line in lines:
+                self.hub.publish(srv_uuid, "log", line)
+            return ok({"received": len(lines)})
+
+        return err("Not found", 404)

@@ -1,0 +1,317 @@
+"""PteroLite Panel Entrypoint — lightweight HTTP server, SSE console streamer, and domain proxy."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import os
+import queue
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from app.auth import authenticate_request, get_server_access
+from app.db import Database, utc_now
+from app.node_client import ConsoleHub
+from app.routes import ApiRouter
+
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(ROOT_DIR, "static")
+
+
+class PanelServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address: tuple[str, int], db: Database, hub: ConsoleHub) -> None:
+        self.db = db
+        self.hub = hub
+        self.router = ApiRouter(db, hub)
+        super().__init__(server_address, PanelRequestHandler)
+
+
+class PanelRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Suppress noisy static asset access logs; errors still print via log_error
+        pass
+
+    def _base_url(self) -> str:
+        host = self.headers.get("Host") or f"127.0.0.1:{self.server.server_port}"
+        scheme = "https" if self.headers.get("X-Forwarded-Proto") == "https" else "http"
+        return f"{scheme}://{host}"
+
+    def _read_body_bytes(self) -> bytes:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return b""
+        if length > 10 * 1024 * 1024:
+            raise ValueError("Payload too large (max 10 MB)")
+        return self.rfile.read(length)
+
+    def _send_json(self, status: int, payload: Any, extra_headers: dict[str, str] | None = None) -> None:
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _try_domain_proxy(self, method: str, path: str, raw_body: bytes) -> bool:
+        """If request Host matches a linked http_proxy domain, proxy it to the target server."""
+        host_header = (self.headers.get("Host") or "").split(":")[0].strip().lower()
+        if not host_header or host_header in ("127.0.0.1", "localhost", "::1"):
+            return False
+
+        with self.server.db.read() as conn:
+            row = conn.execute(
+                """
+                SELECT d.target_port, d.link_type, n.fqdn AS node_fqdn, s.suspended
+                FROM domains d
+                JOIN servers s ON s.id = d.server_id
+                JOIN nodes n ON n.id = s.node_id
+                WHERE d.domain_name = ? AND d.link_type = 'http_proxy'
+                """,
+                (host_header,),
+            ).fetchone()
+
+        if not row:
+            return False
+        if row["suspended"]:
+            self._send_json(503, {"error": "Linked server is suspended"})
+            return True
+
+        target_url = f"http://{row['node_fqdn']}:{int(row['target_port'])}{self.path}"
+        fwd_headers = {
+            k: v
+            for k, v in self.headers.items()
+            if k.lower() not in ("host", "content-length", "connection")
+        }
+        fwd_headers["X-Forwarded-Host"] = self.headers.get("Host", host_header)
+        req = urllib.request.Request(
+            target_url,
+            data=raw_body if method in ("POST", "PUT", "PATCH") else None,
+            headers=fwd_headers,
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15.0) as resp:
+                data = resp.read()
+                self.send_response(resp.status)
+                for k, v in resp.getheaders():
+                    if k.lower() not in ("transfer-encoding", "connection", "content-length"):
+                        self.send_header(k, v)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        except urllib.error.HTTPError as exc:
+            data = exc.read()
+            self.send_response(exc.code)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except Exception as exc:
+            self._send_json(
+                502,
+                {"error": f"Linked domain '{host_header}' backend unreachable: {exc}"},
+            )
+        return True
+
+    def _handle_sse_console(self, server_ident: str) -> None:
+        user = authenticate_request(self.server.db, self.headers)
+        if not user:
+            # Also allow ?token= query param for EventSource clients if needed
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            tok = qs.get("token", [""])[0]
+            if tok:
+                fake_headers = {"Authorization": f"Bearer {tok}"}
+                user = authenticate_request(self.server.db, fake_headers)
+        if not user:
+            self._send_json(401, {"error": "Authentication required"})
+            return
+
+        srv, perms = get_server_access(self.server.db, user, server_ident)
+        if not srv or "console" not in perms:
+            self._send_json(404, {"error": "Server not found or access denied"})
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+
+        history, q = self.server.hub.subscribe(srv["uuid"])
+        try:
+            init_payload = json.dumps({"status": srv["status"], "lines": history})
+            self.wfile.write(f"event: init\ndata: {init_payload}\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+            while True:
+                try:
+                    msg = q.get(timeout=15.0)
+                    data = json.dumps(msg["data"])
+                    self.wfile.write(f"event: {msg['type']}\ndata: {data}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            self.server.hub.unsubscribe(srv["uuid"], q)
+
+    def _serve_static(self, url_path: str) -> None:
+        clean = urllib.parse.unquote(url_path.split("?", 1)[0]).lstrip("/")
+        if not clean:
+            clean = "index.html"
+        target = os.path.realpath(os.path.join(STATIC_DIR, clean))
+        static_root = os.path.realpath(STATIC_DIR)
+        if os.path.commonpath([static_root, target]) != static_root or not os.path.isfile(target):
+            # SPA fallback to index.html for non-API routes
+            target = os.path.join(static_root, "index.html")
+        if not os.path.isfile(target):
+            self._send_json(404, {"error": "Static file not found"})
+            return
+
+        ctype, _ = mimetypes.guess_type(target)
+        with open(target, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype or "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _dispatch(self, method: str) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+
+        try:
+            raw_body = self._read_body_bytes() if method in ("POST", "PUT", "PATCH") else b""
+        except ValueError as exc:
+            self._send_json(413, {"ok": False, "error": str(exc)})
+            return
+
+        if not path.startswith("/api/"):
+            if self._try_domain_proxy(method, path, raw_body):
+                return
+            if method == "GET":
+                self._serve_static(path)
+            else:
+                self._send_json(405, {"ok": False, "error": "Method not allowed"})
+            return
+
+        # Special SSE streaming route
+        parts = [p for p in path.split("/") if p]
+        if (
+            method == "GET"
+            and len(parts) == 5
+            and parts[0] == "api"
+            and parts[1] == "servers"
+            and parts[3] == "console"
+            and parts[4] == "stream"
+        ):
+            self._handle_sse_console(parts[2])
+            return
+
+        body: dict[str, Any] = {}
+        if raw_body:
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+                if not isinstance(body, dict):
+                    body = {"data": body}
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return
+
+        res = self.server.router.handle(
+            method=method,
+            path=path,
+            query=query,
+            headers=self.headers,
+            body=body,
+            client_ip=self.client_address[0] if self.client_address else "",
+            base_url=self._base_url(),
+        )
+        self._send_json(res.status, res.body, res.headers)
+
+    def do_GET(self) -> None:
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:
+        self._dispatch("POST")
+
+    def do_PUT(self) -> None:
+        self._dispatch("PUT")
+
+    def do_DELETE(self) -> None:
+        self._dispatch("DELETE")
+
+
+def start_node_watchdog(db: Database, stop_event: threading.Event, stale_seconds: int = 35) -> threading.Thread:
+    """Marks nodes offline if they haven't sent a heartbeat within `stale_seconds`."""
+
+    def _loop() -> None:
+        while not stop_event.wait(10.0):
+            cutoff = utc_now() - stale_seconds
+            with db.write() as conn:
+                conn.execute(
+                    """
+                    UPDATE nodes SET status = 'offline'
+                    WHERE status = 'online' AND (last_seen_at IS NULL OR last_seen_at < ?)
+                    """,
+                    (cutoff,),
+                )
+
+    t = threading.Thread(target=_loop, name="node-watchdog", daemon=True)
+    t.start()
+    return t
+
+
+def run_panel(host: str = "0.0.0.0", port: int = 8080, db_path: str | None = None) -> None:
+    resolved_db = db_path or os.path.join(ROOT_DIR, "data", "panel.db")
+    db = Database(resolved_db)
+    hub = ConsoleHub()
+    server = PanelServer((host, port), db, hub)
+    stop_event = threading.Event()
+    start_node_watchdog(db, stop_event)
+
+    print(f"[PteroLite Panel] Listening on http://{host}:{port}")
+    print(f"[PteroLite Panel] Database: {resolved_db}")
+    print("[PteroLite Panel] Default Admin : admin@pterolite.local / admin123")
+    print("[PteroLite Panel] Default Client: client@pterolite.local / client123")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[PteroLite Panel] Shutting down...")
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="PteroLite Lightweight Server Control Panel")
+    parser.add_argument("--host", default=os.environ.get("PANEL_HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PANEL_PORT", "8080")))
+    parser.add_argument("--db", default=os.environ.get("PANEL_DB", None))
+    args = parser.parse_args()
+    run_panel(host=args.host, port=args.port, db_path=args.db)
+
+
+if __name__ == "__main__":
+    main()
