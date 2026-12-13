@@ -32,6 +32,16 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+try:
+    from app.privdrop import drop_root_privileges, get_process_identity
+except ImportError:
+    def get_process_identity() -> dict[str, Any]:
+        is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+        return {"is_root": is_root, "username": "root" if is_root else os.environ.get("USER", "user")}
+
+    def drop_root_privileges(target_user: str | None = None, writable_paths: Any = ()) -> dict[str, Any]:
+        return get_process_identity()
+
 
 def utc_now() -> int:
     return int(time.time())
@@ -701,6 +711,7 @@ class NodeAgent:
     def collect_telemetry(self) -> dict[str, Any]:
         used_mb, total_mb = _get_memory_mb()
         disk = shutil.disk_usage(self.volumes_dir)
+        ident = get_process_identity()
         return {
             "cpu_percent": self.cpu_sampler.sample(),
             "memory_used_mb": used_mb,
@@ -711,6 +722,8 @@ class NodeAgent:
             "hostname": socket.gethostname(),
             "python": platform.python_version(),
             "java": _detect_java(self.volumes_dir),
+            "process_user": ident.get("username"),
+            "is_root": bool(ident.get("is_root")),
         }
 
     def send_heartbeat(self) -> None:
@@ -1233,6 +1246,7 @@ def main() -> None:
     parser.add_argument("--token", help="Node Token Secret from Panel")
     parser.add_argument("--port", type=int, default=8085, help="Local daemon listen port")
     parser.add_argument("--volumes", default="./volumes", help="Directory for server volumes")
+    parser.add_argument("--user", default=os.environ.get("NODE_RUN_AS", None), help="Drop root to this POSIX user")
     args = parser.parse_args()
 
     if args.link and args.node_id and args.token:
@@ -1255,6 +1269,18 @@ def main() -> None:
             "No node_config.json found. Link this node using:\n"
             "  py node_agent.py --link http://127.0.0.1:8080 --node-id <ID> --token <SECRET>"
         )
+
+    ident = drop_root_privileges(
+        args.user,
+        writable_paths=[args.config, cfg.get("volumes_dir", "./volumes")],
+    )
+    if ident.get("is_root"):
+        print(
+            "[Security Warning] NodeAgent is running as root (UID 0). "
+            "Run `sudo bash scripts/harden_nonroot.sh` or pass `--user rainyclouds`."
+        )
+    else:
+        print(f"[NodeAgent] Running unprivileged as '{ident.get('username')}'")
 
     agent = NodeAgent(cfg)
     agent.run()

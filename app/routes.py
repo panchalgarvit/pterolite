@@ -50,6 +50,7 @@ from app.modrinth import (
     search_compatible_projects,
 )
 from app.node_client import ConsoleHub, NodeClientError, call_node, node_base_url
+from app.privdrop import get_process_identity
 
 
 class ApiResponse:
@@ -1778,6 +1779,182 @@ class ApiRouter:
                 )
                 return ok({"jar": jar_info, "node": dl_res})
 
+        if sub == "properties":
+            if "files" not in perms and "startup" not in perms and "settings" not in perms:
+                return err("Missing permission to manage server.properties", 403)
+            with self.db.read() as conn:
+                primary_alloc = conn.execute(
+                    "SELECT port FROM allocations WHERE server_id = ? ORDER BY id ASC LIMIT 1",
+                    (srv["id"],),
+                ).fetchone()
+            assigned_port = int(primary_alloc["port"]) if primary_alloc else 25565
+            defaults = {
+                "online-mode": "true",
+                "enforce-secure-profile": "true",
+                "motd": f"{srv['name']} — Hosted on Rainy Clouds",
+                "max-players": "20",
+                "difficulty": "easy",
+                "gamemode": "survival",
+                "force-gamemode": "false",
+                "hardcore": "false",
+                "pvp": "true",
+                "white-list": "false",
+                "enforce-whitelist": "false",
+                "enable-command-block": "false",
+                "allow-flight": "false",
+                "allow-nether": "true",
+                "spawn-monsters": "true",
+                "spawn-animals": "true",
+                "spawn-npcs": "true",
+                "spawn-protection": "16",
+                "view-distance": "10",
+                "simulation-distance": "10",
+                "level-name": "world",
+                "level-seed": "",
+                "level-type": "minecraft:normal",
+                "resource-pack": "",
+                "server-ip": "",
+                "server-port": str(assigned_port),
+            }
+
+            def _parse_props(text: str) -> dict[str, str]:
+                parsed = dict(defaults)
+                for raw_line in (text or "").splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    if k:
+                        parsed[k] = v.strip()
+                parsed["server-port"] = str(assigned_port)
+                parsed["server-ip"] = ""
+                return parsed
+
+            def _render_props(existing_text: str, updates: dict[str, str]) -> str:
+                clean_updates = {str(k).strip(): str(v).replace("\r", "").replace("\n", "") for k, v in updates.items() if str(k).strip()}
+                clean_updates["server-port"] = str(assigned_port)
+                clean_updates["server-ip"] = ""
+                out_lines: list[str] = []
+                seen: set[str] = set()
+                has_header = False
+                for raw_line in (existing_text or "").splitlines():
+                    stripped = raw_line.strip()
+                    if stripped.startswith("#Minecraft server properties"):
+                        has_header = True
+                    if not stripped or stripped.startswith("#") or "=" not in stripped:
+                        out_lines.append(raw_line.rstrip("\r"))
+                        continue
+                    k, _ = stripped.split("=", 1)
+                    k = k.strip()
+                    if not k or k in seen:
+                        continue
+                    seen.add(k)
+                    val = clean_updates[k] if k in clean_updates else stripped.split("=", 1)[1].strip()
+                    out_lines.append(f"{k}={val}")
+                if not has_header and not out_lines:
+                    out_lines.append("#Minecraft server properties")
+                for k, v in clean_updates.items():
+                    if k not in seen:
+                        out_lines.append(f"{k}={v}")
+                        seen.add(k)
+                return "\n".join(out_lines) + "\n"
+
+            if len(parts) == 2 and method == "GET":
+                existing_raw = ""
+                exists = False
+                try:
+                    rf = call_node(srv, "POST", f"/api/servers/{srv['uuid']}/files/read", {"path": "/server.properties"})
+                    existing_raw = rf.get("content", "")
+                    exists = True
+                except NodeClientError as exc:
+                    if exc.status_code != 404 and "does not exist" not in str(exc).lower() and "no such file" not in str(exc).lower():
+                        # File simply missing yet -> return defaults cleanly if file not found, else error if node offline
+                        if exc.status_code in (502, 503, 504):
+                            return err(str(exc), exc.status_code)
+                props = _parse_props(existing_raw)
+                return ok(
+                    {
+                        "exists": exists,
+                        "properties": props,
+                        "raw": existing_raw or _render_props("", props),
+                        "server_status": srv["status"],
+                        "assigned_port": assigned_port,
+                    }
+                )
+
+            if len(parts) == 2 and method == "PUT":
+                existing_raw = ""
+                try:
+                    rf = call_node(srv, "POST", f"/api/servers/{srv['uuid']}/files/read", {"path": "/server.properties"})
+                    existing_raw = rf.get("content", "")
+                except NodeClientError as exc:
+                    if exc.status_code in (502, 503, 504):
+                        return err(str(exc), exc.status_code)
+
+                if isinstance(body.get("raw_text"), str) and "properties" not in body:
+                    incoming = _parse_props(body["raw_text"])
+                    new_content = _render_props(body["raw_text"], incoming)
+                else:
+                    incoming_map = body.get("properties") or {}
+                    if not isinstance(incoming_map, dict):
+                        return err("properties must be an object", 400)
+                    merged = _parse_props(existing_raw)
+                    for k, v in incoming_map.items():
+                        ks = str(k).strip()
+                        if ks:
+                            merged[ks] = str(v).strip()
+                    new_content = _render_props(existing_raw, merged)
+
+                try:
+                    call_node(
+                        srv,
+                        "POST",
+                        f"/api/servers/{srv['uuid']}/files/write",
+                        {"path": "/server.properties", "content": new_content},
+                    )
+                except NodeClientError as exc:
+                    return err(str(exc), exc.status_code)
+
+                restarted = False
+                if body.get("restart") and "power" in perms:
+                    try:
+                        runtime_payload = _build_node_runtime_payload(self.db, srv)
+                        res_pw = call_node(
+                            srv,
+                            "POST",
+                            f"/api/servers/{srv['uuid']}/power",
+                            {"action": "restart", "server": runtime_payload},
+                            timeout=15.0,
+                        )
+                        restarted = True
+                        new_status = res_pw.get("status") or "starting"
+                        with self.db.write() as conn:
+                            conn.execute(
+                                "UPDATE servers SET status = ?, updated_at = ? WHERE id = ?",
+                                (new_status, utc_now(), srv["id"]),
+                            )
+                        self.hub.publish(srv["uuid"], "status", {"status": new_status})
+                    except NodeClientError:
+                        pass
+
+                log_activity(
+                    self.db,
+                    "server.properties.update",
+                    user_id=user["id"],
+                    server_id=srv["id"],
+                    detail={"restarted": restarted},
+                    ip_address=client_ip,
+                )
+                return ok(
+                    {
+                        "properties": _parse_props(new_content),
+                        "raw": new_content,
+                        "restarted": restarted,
+                        "needs_restart": (srv["status"] == "running") and not restarted,
+                    }
+                )
+
         if sub == "java":
             if len(parts) == 2 and method == "GET":
                 try:
@@ -1843,6 +2020,15 @@ class ApiRouter:
                         """
                     ).fetchall()
                 ]
+            panel_ident = get_process_identity()
+            root_nodes = []
+            for n in nodes_rows:
+                try:
+                    tel = json.loads(n.get("telemetry_json") or "{}")
+                except Exception:
+                    tel = {}
+                if tel.get("is_root"):
+                    root_nodes.append(n["name"])
             return ok(
                 {
                     "stats": {
@@ -1860,6 +2046,11 @@ class ApiRouter:
                         "allocated_memory_mb": sum(s["memory_mb"] for s in servers_rows),
                         "total_disk_mb": sum(n["disk_mb"] for n in nodes_rows),
                         "allocated_disk_mb": sum(s["disk_mb"] for s in servers_rows),
+                    },
+                    "security": {
+                        "panel_is_root": bool(panel_ident.get("is_root")),
+                        "panel_user": panel_ident.get("username"),
+                        "nodes_running_as_root": root_nodes,
                     },
                     "recent_activity": recent,
                 }

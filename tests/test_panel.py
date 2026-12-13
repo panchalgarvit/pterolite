@@ -748,6 +748,34 @@ class PteroLiteIntegrationTest(unittest.TestCase):
         self.assertEqual(len(mr_res["hits"]), 1)
         self.assertEqual(mr_res["hits"][0]["project_id"], "compat1")
 
+        # 6. Structured Minecraft server.properties GET + PUT (cracked/offline toggles + port lock)
+        st, gp = http_json(f"{self.panel_url}/api/servers/{srv_id}/properties", "GET", token=user_tok)
+        self.assertEqual(st, 200)
+        self.assertEqual(gp["properties"]["online-mode"], "true")
+
+        st, sp = http_json(
+            f"{self.panel_url}/api/servers/{srv_id}/properties",
+            "PUT",
+            {
+                "properties": {
+                    "online-mode": "false",
+                    "enforce-secure-profile": "false",
+                    "motd": "Cracked Friendly",
+                    "server-port": "99999",  # Should be ignored and locked to allocated port
+                }
+            },
+            token=user_tok,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(sp["properties"]["online-mode"], "false")
+        self.assertEqual(sp["properties"]["enforce-secure-profile"], "false")
+        self.assertEqual(sp["properties"]["motd"], "Cracked Friendly")
+        self.assertEqual(sp["properties"]["server-port"], str(gp["assigned_port"]))
+
+        st, ov = http_json(f"{self.panel_url}/api/admin/overview", "GET", token=admin_tok)
+        self.assertEqual(st, 200)
+        self.assertIn("panel_is_root", ov["security"])
+
     def test_ip_masking_editable_subdomain_and_cloudflare_srv_sync(self) -> None:
         _, admin_login = http_json(
             f"{self.panel_url}/api/auth/login",
@@ -856,7 +884,8 @@ class PteroLiteIntegrationTest(unittest.TestCase):
             with open(props, "w", encoding="utf-8") as f:
                 f.write("server-ip=127.0.0.1\nserver-port=25565\nmotd=Test\n")
             _sync_mc_server_properties(mc_dir, "3000")
-            txt = open(props, encoding="utf-8").read()
+            with open(props, encoding="utf-8") as f:
+                txt = f.read()
             self.assertIn("server-port=3000", txt)
             self.assertIn("server-ip=\n", txt)
             self.assertIn("motd=Test", txt)

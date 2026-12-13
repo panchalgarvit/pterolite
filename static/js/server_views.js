@@ -114,6 +114,8 @@ export function renderServerDetail() {
     `;
   } else if (state.serverTab === "files") {
     tabBody = `<div class="card" id="files-pane"><div class="muted">Loading files from node...</div></div>`;
+  } else if (state.serverTab === "properties") {
+    tabBody = `<div id="properties-pane"><div class="card muted">Loading server.properties...</div></div>`;
   } else if (state.serverTab === "modrinth") {
     tabBody = `<div id="modrinth-pane"><div class="card muted">Loading compatible Modrinth catalog...</div></div>`;
   } else if (state.serverTab === "databases") {
@@ -244,6 +246,7 @@ export function renderServerDetail() {
     <div class="subnav">
       ${tabBtn("console", "Console", icons.terminal(14))}
       ${tabBtn("files", "Files", icons.folder(14))}
+      ${isMc ? tabBtn("properties", "Properties", icons.sliders(14)) : ""}
       ${tabBtn("modrinth", "Plugins / Mods", icons.sparkles(14))}
       ${tabBtn("databases", "Databases", icons.database(14))}
       ${tabBtn("schedules", "Schedules", icons.clock(14))}
@@ -269,7 +272,9 @@ export async function hydrateServerTab(onRefreshShell) {
       (s.startup_command || "").toLowerCase().includes("java");
     if (isMc) checkJavaBanner(s);
   } else if (state.serverTab === "files") {
-    await loadFilesPane();
+    await loadFilesPane(onRefreshShell);
+  } else if (state.serverTab === "properties") {
+    await loadPropertiesPane(onRefreshShell);
   } else if (state.serverTab === "modrinth") {
     await loadModrinthPane();
   } else if (state.serverTab === "databases") {
@@ -663,9 +668,323 @@ async function loadModrinthPane() {
 }
 
 // ======================================================================
+// Visual Minecraft server.properties Editor
+// ======================================================================
+async function loadPropertiesPane(onRefreshShell) {
+  const s = state.cache.currentServer;
+  const pane = document.getElementById("properties-pane");
+  if (!pane) return;
+
+  try {
+    const res = await api(`/api/servers/${s.id}/properties`);
+    const props = { ...(res.properties || {}) };
+    let showRaw = false;
+    let searchFilter = "";
+
+    const knownGroups = [
+      {
+        title: "Authentication & Access",
+        icon: icons.shield(15),
+        fields: [
+          {
+            key: "online-mode",
+            label: "Online Mode (Mojang Auth)",
+            type: "bool",
+            hint: "Set to False for Offline / Cracked players. Automatically disables Enforce Secure Profile.",
+          },
+          {
+            key: "enforce-secure-profile",
+            label: "Enforce Secure Profile",
+            type: "bool",
+            hint: "Must be False when Online Mode is False, otherwise players get 'Invalid session / missing public key'.",
+          },
+          { key: "white-list", label: "Enable Whitelist", type: "bool" },
+          { key: "enforce-whitelist", label: "Enforce Whitelist Immediately", type: "bool" },
+          { key: "max-players", label: "Max Players", type: "number" },
+          { key: "player-idle-timeout", label: "Idle Kick Timeout (min, 0=off)", type: "number" },
+          { key: "hide-online-players", label: "Hide Player List", type: "bool" },
+          { key: "enable-status", label: "Show in Server List", type: "bool" },
+        ],
+      },
+      {
+        title: "Gameplay & World",
+        icon: icons.globe(15),
+        fields: [
+          { key: "motd", label: "Server MOTD", type: "text" },
+          {
+            key: "gamemode",
+            label: "Default Gamemode",
+            type: "select",
+            options: ["survival", "creative", "adventure", "spectator"],
+          },
+          {
+            key: "difficulty",
+            label: "Difficulty",
+            type: "select",
+            options: ["peaceful", "easy", "normal", "hard"],
+          },
+          { key: "force-gamemode", label: "Force Gamemode on Join", type: "bool" },
+          { key: "pvp", label: "Allow PvP", type: "bool" },
+          { key: "hardcore", label: "Hardcore Mode", type: "bool" },
+          { key: "allow-flight", label: "Allow Flight", type: "bool" },
+          { key: "enable-command-block", label: "Enable Command Blocks", type: "bool" },
+          { key: "allow-nether", label: "Allow Nether", type: "bool" },
+          { key: "spawn-monsters", label: "Spawn Monsters", type: "bool" },
+          { key: "spawn-animals", label: "Spawn Animals", type: "bool" },
+          { key: "spawn-npcs", label: "Spawn Villagers / NPCs", type: "bool" },
+        ],
+      },
+      {
+        title: "Performance & World Gen",
+        icon: icons.cpu(15),
+        fields: [
+          { key: "view-distance", label: "View Distance (chunks)", type: "number" },
+          { key: "simulation-distance", label: "Simulation Distance (chunks)", type: "number" },
+          { key: "spawn-protection", label: "Spawn Protection Radius", type: "number" },
+          { key: "level-name", label: "World Folder Name", type: "text" },
+          { key: "level-seed", label: "World Seed", type: "text" },
+          {
+            key: "level-type",
+            label: "World Type",
+            type: "select",
+            options: ["minecraft:normal", "minecraft:flat", "minecraft:large_biomes", "minecraft:amplified"],
+          },
+          { key: "resource-pack", label: "Resource Pack URL", type: "text" },
+          { key: "resource-pack-prompt", label: "Resource Pack Prompt", type: "text" },
+        ],
+      },
+    ];
+
+    const knownKeys = new Set(knownGroups.flatMap((g) => g.fields.map((f) => f.key)));
+    knownKeys.add("server-port");
+    knownKeys.add("server-ip");
+
+    const renderField = (f) => {
+      const val = props[f.key] ?? "";
+      let control = "";
+      if (f.type === "bool") {
+        const isTrue = String(val).toLowerCase() === "true";
+        control = `
+          <select class="select mono prop-input" data-prop-key="${esc(f.key)}">
+            <option value="true" ${isTrue ? "selected" : ""}>true (Enabled)</option>
+            <option value="false" ${!isTrue ? "selected" : ""}>false (Disabled)</option>
+          </select>
+        `;
+      } else if (f.type === "select") {
+        const opts = f.options.includes(val) ? f.options : [...f.options, val].filter(Boolean);
+        control = `
+          <select class="select mono prop-input" data-prop-key="${esc(f.key)}">
+            ${opts.map((o) => `<option value="${esc(o)}" ${val === o ? "selected" : ""}>${esc(o)}</option>`).join("")}
+          </select>
+        `;
+      } else {
+        control = `<input class="input ${f.key === "motd" || f.key === "resource-pack-prompt" ? "" : "mono"} prop-input" type="${f.type === "number" ? "number" : "text"}" data-prop-key="${esc(f.key)}" value="${esc(val)}" />`;
+      }
+      return `
+        <div class="form-group">
+          <label class="form-label">${esc(f.label)} <span class="mono muted" style="font-size:11px">(${esc(f.key)})</span></label>
+          ${control}
+          ${f.hint ? `<div class="kpi-sub">${esc(f.hint)}</div>` : ""}
+        </div>
+      `;
+    };
+
+    const draw = () => {
+      const isOffline = String(props["online-mode"] || "true").toLowerCase() === "false";
+      const extraKeys = Object.keys(props)
+        .filter((k) => !knownKeys.has(k) && (!searchFilter || k.toLowerCase().includes(searchFilter) || String(props[k]).toLowerCase().includes(searchFilter)))
+        .sort();
+
+      pane.innerHTML = `
+        <div class="card" style="margin-bottom:16px">
+          <div class="flex-between">
+            <div>
+              <h3 class="card-title">${icons.sliders(16)} Minecraft server.properties Editor</h3>
+              <div class="muted" style="font-size:12.5px">
+                ${res.exists ? "Editing live <code>/server.properties</code>" : "Creating initial <code>/server.properties</code>"}
+                • Assigned Port: <code class="mono">${res.assigned_port}</code> (auto-locked)
+                • Status: <strong>${esc(s.status)}</strong>
+              </div>
+            </div>
+            <div class="flex-row">
+              <button type="button" class="btn btn-sm" id="prop-toggle-raw">${showRaw ? "Visual Editor" : "Raw Text"}</button>
+              <button type="button" class="btn btn-sm" id="prop-save-btn">Save Properties</button>
+              <button type="button" class="btn btn-primary btn-sm" id="prop-save-restart-btn">${icons.refresh(13)} Save & Restart Server</button>
+            </div>
+          </div>
+
+          ${
+            isOffline
+              ? `<div style="margin-top:12px;padding:10px 14px;border-radius:10px;border:1px solid rgba(52,211,153,0.45);background:rgba(52,211,153,0.1);font-size:12.5px">
+                  <strong>Offline / Cracked Mode Enabled:</strong> <code>online-mode=false</code> &amp; <code>enforce-secure-profile=false</code>.
+                  ${s.status === "running" ? "<strong>Click 'Save &amp; Restart Server'</strong> so Paper/Fabric reloads this setting." : "Start the server to apply."}
+                </div>`
+              : `<div style="margin-top:12px;padding:10px 14px;border-radius:10px;border:1px solid var(--border);background:var(--bg-input);font-size:12.5px" class="muted">
+                  Want to allow cracked/offline clients? Set <strong>Online Mode</strong> to <code>false</code> below (we will also disable <code>enforce-secure-profile</code> automatically) and click <strong>Save &amp; Restart Server</strong>.
+                </div>`
+          }
+        </div>
+
+        ${
+          showRaw
+            ? `<div class="card">
+                <div class="form-group">
+                  <label class="form-label">Raw <code>/server.properties</code></label>
+                  <textarea class="textarea" id="prop-raw-area" rows="22" spellcheck="false">${esc(
+                    Object.entries(props)
+                      .sort(([a], [b]) => a.localeCompare(b))
+                      .map(([k, v]) => `${k}=${v}`)
+                      .join("\n")
+                  )}</textarea>
+                </div>
+              </div>`
+            : `
+          ${knownGroups
+            .map(
+              (grp, idx) => `
+            <div class="card" style="margin-bottom:16px;--stagger:${idx}">
+              <div class="card-header"><h3 class="card-title">${grp.icon} ${esc(grp.title)}</h3></div>
+              <div class="grid-3">
+                ${grp.fields.map(renderField).join("")}
+              </div>
+            </div>
+          `
+            )
+            .join("")}
+
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">${icons.file(15)} Additional Properties (${extraKeys.length})</h3>
+              <div class="flex-row">
+                <input class="input" id="prop-search-inp" value="${esc(searchFilter)}" placeholder="Filter properties..." style="width:180px;padding:6px 10px" />
+                <button type="button" class="btn btn-sm" id="prop-add-key-btn">+ Add Key</button>
+              </div>
+            </div>
+            <div class="grid-3">
+              ${
+                extraKeys.length
+                  ? extraKeys
+                      .map(
+                        (k) => `
+                    <div class="form-group">
+                      <label class="form-label mono" style="font-size:12px">${esc(k)}</label>
+                      <input class="input mono prop-input" data-prop-key="${esc(k)}" value="${esc(props[k] ?? "")}" />
+                    </div>
+                  `
+                      )
+                      .join("")
+                  : `<div class="muted">No extra custom properties matching filter.</div>`
+              }
+            </div>
+          </div>
+        `
+        }
+      `;
+
+      document.querySelectorAll(".prop-input").forEach((inp) => {
+        inp.onchange = () => {
+          const k = inp.getAttribute("data-prop-key");
+          props[k] = inp.value;
+          if (k === "online-mode" && inp.value === "false") {
+            props["enforce-secure-profile"] = "false";
+            toast("Set online-mode=false & enforce-secure-profile=false");
+            draw();
+          } else if (k === "online-mode") {
+            draw();
+          }
+        };
+      });
+
+      const searchEl = document.getElementById("prop-search-inp");
+      if (searchEl) {
+        searchEl.oninput = () => {
+          searchFilter = searchEl.value.trim().toLowerCase();
+          draw();
+          const nf = document.getElementById("prop-search-inp");
+          if (nf) {
+            nf.focus();
+            nf.setSelectionRange(nf.value.length, nf.value.length);
+          }
+        };
+      }
+
+      const addKeyBtn = document.getElementById("prop-add-key-btn");
+      if (addKeyBtn) {
+        addKeyBtn.onclick = async () => {
+          const k = await showPrompt("Property key (e.g. accepts-transfers):", "", {
+            title: "Add server.properties Key",
+            confirmText: "Add Property",
+          });
+          if (!k) return;
+          const clean = k.trim();
+          if (clean) {
+            if (!(clean in props)) props[clean] = "";
+            draw();
+          }
+        };
+      }
+
+      document.getElementById("prop-toggle-raw").onclick = () => {
+        if (showRaw) {
+          const rawArea = document.getElementById("prop-raw-area");
+          if (rawArea) {
+            for (const line of rawArea.value.split("\n")) {
+              const t = line.trim();
+              if (!t || t.startsWith("#") || !t.includes("=")) continue;
+              const idx = t.indexOf("=");
+              const kk = t.slice(0, idx).trim();
+              if (kk) props[kk] = t.slice(idx + 1).trim();
+            }
+          }
+        }
+        showRaw = !showRaw;
+        draw();
+      };
+
+      const saveProps = async (restartAfter) => {
+        try {
+          const payload = { restart: Boolean(restartAfter) };
+          if (showRaw) {
+            payload.raw_text = document.getElementById("prop-raw-area").value;
+          } else {
+            document.querySelectorAll(".prop-input").forEach((inp) => {
+              props[inp.getAttribute("data-prop-key")] = inp.value;
+            });
+            payload.properties = props;
+          }
+          const saveRes = await api(`/api/servers/${s.id}/properties`, {
+            method: "PUT",
+            body: payload,
+          });
+          Object.assign(props, saveRes.properties || {});
+          if (saveRes.restarted) {
+            toast("Properties saved & server restarting!");
+            if (onRefreshShell) onRefreshShell();
+          } else if (saveRes.needs_restart) {
+            toast("Properties saved! Restart the server so changes take effect.");
+          } else {
+            toast("server.properties saved!");
+          }
+          draw();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      };
+
+      document.getElementById("prop-save-btn").onclick = () => saveProps(false);
+      document.getElementById("prop-save-restart-btn").onclick = () => saveProps(true);
+    };
+
+    draw();
+  } catch (err) {
+    pane.innerHTML = `<div class="card muted">${esc(err.message)}</div>`;
+  }
+}
+
+// ======================================================================
 // Pro File Manager (Editor, Binary Upload/Download, Zip, Bulk Actions)
 // ======================================================================
-async function loadFilesPane() {
+async function loadFilesPane(onRefreshShell) {
   const s = state.cache.currentServer;
   const pane = document.getElementById("files-pane");
   if (!pane) return;
@@ -683,12 +1002,26 @@ async function loadFilesPane() {
             <span class="muted" style="font-size:12px" id="ed-lines">${lineCount} lines</span>
           </div>
           <div class="flex-row">
+            ${
+              state.editingFile.endsWith("/server.properties") || state.editingFile === "server.properties"
+                ? `<button class="btn btn-sm" id="open-visual-props-btn">${icons.sliders(13)} Visual Properties Editor</button>`
+                : ""
+            }
             <button class="btn btn-sm" id="file-back-btn">← Back</button>
             <button class="btn btn-primary btn-sm" id="file-save-btn">Save File (Ctrl+S)</button>
           </div>
         </div>
         <textarea class="textarea" id="file-editor-area" rows="20" spellcheck="false">${esc(res.content)}</textarea>
       `;
+      const vpBtn = document.getElementById("open-visual-props-btn");
+      if (vpBtn) {
+        vpBtn.onclick = () => {
+          state.serverTab = "properties";
+          state.editingFile = null;
+          if (onRefreshShell) onRefreshShell();
+          hydrateServerTab(onRefreshShell);
+        };
+      }
       const ed = document.getElementById("file-editor-area");
       const saveNow = async () => {
         try {

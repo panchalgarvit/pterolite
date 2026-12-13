@@ -18,6 +18,7 @@ from typing import Any
 from app.auth import authenticate_request, get_server_access
 from app.db import Database, log_activity, utc_now
 from app.node_client import ConsoleHub, NodeClientError
+from app.privdrop import drop_root_privileges, get_process_identity
 from app.routes import ApiRouter, run_schedule_task
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -340,8 +341,21 @@ def start_schedule_runner(db: Database, hub: ConsoleHub, stop_event: threading.E
     return t
 
 
-def run_panel(host: str = "0.0.0.0", port: int = 8080, db_path: str | None = None) -> None:
+def run_panel(
+    host: str = "0.0.0.0",
+    port: int = 8080,
+    db_path: str | None = None,
+    run_as: str | None = None,
+) -> None:
     resolved_db = db_path or os.path.join(ROOT_DIR, "data", "panel.db")
+    ident = drop_root_privileges(run_as, writable_paths=[os.path.dirname(resolved_db), resolved_db])
+    if ident.get("is_root"):
+        print(
+            "[Security Warning] Rainy Clouds Panel is running as root (UID 0). "
+            "Run `sudo bash scripts/harden_nonroot.sh` or pass `--user rainyclouds`."
+        )
+    else:
+        print(f"[Rainy Clouds] Running unprivileged as '{ident.get('username')}'")
     db = Database(resolved_db)
     hub = ConsoleHub()
     server = PanelServer((host, port), db, hub)
@@ -368,8 +382,9 @@ def main() -> None:
     parser.add_argument("--host", default=os.environ.get("PANEL_HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("PANEL_PORT", "8080")))
     parser.add_argument("--db", default=os.environ.get("PANEL_DB", None))
+    parser.add_argument("--user", default=os.environ.get("PANEL_RUN_AS", None), help="Drop root to this POSIX user")
     args = parser.parse_args()
-    run_panel(host=args.host, port=args.port, db_path=args.db)
+    run_panel(host=args.host, port=args.port, db_path=args.db, run_as=args.user)
 
 
 if __name__ == "__main__":

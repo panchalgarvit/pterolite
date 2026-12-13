@@ -8,10 +8,35 @@ export function renderAdminOverview() {
   const ov = state.cache.overview;
   if (!ov) return `<div class="card">Loading overview...</div>`;
   const st = ov.stats;
+  const sec = ov.security || {};
   const memPct = st.total_memory_mb ? Math.min(100, Math.round((st.allocated_memory_mb / st.total_memory_mb) * 100)) : 0;
   const diskPct = st.total_disk_mb ? Math.min(100, Math.round((st.allocated_disk_mb / st.total_disk_mb) * 100)) : 0;
+  const rootNodes = sec.nodes_running_as_root || [];
+  const hasRootRisk = sec.panel_is_root || rootNodes.length > 0;
 
   return `
+    ${
+      hasRootRisk
+        ? `<div class="card" style="margin-bottom:16px;border-color:rgba(244,63,94,0.55);background:rgba(244,63,94,0.1)">
+            <div class="flex-between">
+              <div>
+                <strong>${icons.shield(15)} Security Notice: Running with Root Privileges</strong>
+                <div class="muted" style="font-size:12.5px;margin-top:4px">
+                  Panel user: <code class="mono">${esc(sec.panel_user || "root")}</code>
+                  ${rootNodes.length ? ` • Root nodes: <code class="mono">${esc(rootNodes.join(", "))}</code>` : ""}.
+                  Run <code class="mono">sudo bash scripts/harden_nonroot.sh</code> on your VPS to isolate under unprivileged user <code class="mono">rainyclouds</code>.
+                </div>
+              </div>
+              <button class="btn btn-sm" id="copy-harden-cmd">Copy Fix Command</button>
+            </div>
+          </div>`
+        : `<div class="card" style="margin-bottom:16px;padding:11px 16px;border-color:rgba(52,211,153,0.4);background:rgba(52,211,153,0.08)">
+            <div class="flex-between" style="font-size:12.5px">
+              <span>${icons.shield(14)} <strong>Non-Root Isolation Active</strong> — Panel running as unprivileged user <code class="mono">${esc(sec.panel_user || "non-root")}</code></span>
+              <span class="status-pill status-verified">Hardened</span>
+            </div>
+          </div>`
+    }
     <div class="grid-4">
       <div class="card" style="--stagger:0">
         <div class="kpi-label">Nodes Online</div>
@@ -135,7 +160,7 @@ export function renderAdminNodes() {
                 <div><div class="muted">Java</div><strong style="color:${javaColor}">${esc(javaLabel)}</strong></div>
               </div>
               <div class="muted mt-1" style="font-size:12px">
-                OS: ${esc(tel.os || "Not linked yet")} • Servers: ${n.servers_count} • Last seen: ${fmtTime(n.last_seen_at)}
+                OS: ${esc(tel.os || "Not linked yet")} • User: <span style="color:${tel.is_root ? "var(--danger)" : "var(--success)"}">${esc(tel.process_user || "—")}${tel.is_root ? " (ROOT!)" : ""}</span> • Servers: ${n.servers_count} • Last seen: ${fmtTime(n.last_seen_at)}
               </div>
               <div class="flex-row mt-2">
                 <button class="btn btn-primary btn-sm node-link-btn" data-id="${n.id}">${icons.link(13)} Link / Token</button>
@@ -479,6 +504,8 @@ export function bindAdminEvents(navigateFn, loadRouteFn, onRefreshShell) {
   if (state.route === "admin-overview") {
     const goN = document.getElementById("ov-go-nodes");
     if (goN) goN.onclick = () => navigateFn("admin-nodes");
+    const cpHarden = document.getElementById("copy-harden-cmd");
+    if (cpHarden) cpHarden.onclick = () => copyText("sudo bash scripts/harden_nonroot.sh", "Hardening command copied");
   }
 
   if (state.route === "admin-nodes") {
