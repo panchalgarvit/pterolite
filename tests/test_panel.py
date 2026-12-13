@@ -864,16 +864,25 @@ class PteroLiteIntegrationTest(unittest.TestCase):
             self.assertEqual(cli_res["server"]["display_address"], "skyblock-alpha.rainyclouds.sryze.cc")
             self.assertEqual(cli_res["server"]["node_fqdn"], "skyblock-alpha.rainyclouds.sryze.cc")
 
-            # Client edits their server address to `bedwars` -> updates Cloudflare SRV via PUT
+            # Client edits their server address to `bedwars` + external Playit port 39412 -> updates Cloudflare SRV via PUT
             st, upd = http_json(
                 f"{self.panel_url}/api/servers/{srv['id']}/settings",
                 "PUT",
-                {"name": "BedWars Hub", "subdomain": "bedwars"},
+                {"name": "BedWars Hub", "subdomain": "bedwars", "external_port": 39412},
                 token=client_tok,
             )
             self.assertEqual(st, 200)
             self.assertEqual(upd["server"]["display_address"], "bedwars.rainyclouds.sryze.cc")
-            self.assertTrue(any(c[0] == "PUT" and c[2]["name"] == "_minecraft._tcp.bedwars.rainyclouds.sryze.cc" and c[2]["data"]["target"] == "play.rainyclouds.sryze.cc" for c in cf_calls))
+            self.assertEqual(upd["server"]["external_port"], 39412)
+            self.assertTrue(
+                any(
+                    c[0] == "PUT"
+                    and c[2]["name"] == "_minecraft._tcp.bedwars.rainyclouds.sryze.cc"
+                    and c[2]["data"]["target"] == "play.rainyclouds.sryze.cc"
+                    and c[2]["data"]["port"] == 39412
+                    for c in cf_calls
+                )
+            )
             self.assertNotIn("198.51.100.77", json.dumps(upd))
 
         # Verify `_sync_mc_server_properties` forces server-port to match allocation & clears 127.0.0.1 bind

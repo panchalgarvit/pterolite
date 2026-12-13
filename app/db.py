@@ -341,6 +341,7 @@ class Database:
             ("allocations", "is_primary", "INTEGER NOT NULL DEFAULT 0"),
             ("servers", "subdomain", "TEXT NOT NULL DEFAULT ''"),
             ("servers", "cf_srv_record_id", "TEXT NOT NULL DEFAULT ''"),
+            ("servers", "external_port", "INTEGER NOT NULL DEFAULT 0"),
         ]
         for table, col, col_def in alters:
             existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}

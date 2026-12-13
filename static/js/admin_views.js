@@ -1114,16 +1114,23 @@ async function openEditServerModal(serverId, loadRouteFn) {
             </div>
           </div>
         </div>
-        <div class="form-group">
-          <label class="form-label">Port Allocation (on ${esc(s.node_name)})</label>
-          <select class="select mono" id="es-alloc">
-            ${freeOrMine
-              .map(
-                (a) =>
-                  `<option value="${a.id}" ${a.id === currentAllocId ? "selected" : ""}>Port ${a.port}${a.id === currentAllocId ? " (Current)" : ""}</option>`
-              )
-              .join("")}
-          </select>
+        <div class="grid-2">
+          <div class="form-group">
+            <label class="form-label">Port Allocation (on ${esc(s.node_name)})</label>
+            <select class="select mono" id="es-alloc">
+              ${freeOrMine
+                .map(
+                  (a) =>
+                    `<option value="${a.id}" ${a.id === currentAllocId ? "selected" : ""}>Port ${a.port}${a.id === currentAllocId ? " (Current)" : ""}</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">External Tunnel / Playit Port (optional)</label>
+            <input class="input mono" type="number" min="0" max="65535" id="es-ext-port" value="${s.external_port || ""}" placeholder="Same as node port" />
+            <div class="kpi-sub">Set your Playit.gg tunnel port so SRV redirects there while keeping local port.</div>
+          </div>
         </div>
         <div class="grid-3">
           <div class="form-group">
@@ -1153,6 +1160,7 @@ async function openEditServerModal(serverId, loadRouteFn) {
           name: document.getElementById("es-name").value,
           subdomain: document.getElementById("es-subdomain").value,
           allocation_id: allocVal ? Number(allocVal) : undefined,
+          external_port: Number(document.getElementById("es-ext-port").value || 0),
           memory_mb: Number(document.getElementById("es-mem").value),
           disk_mb: Number(document.getElementById("es-disk").value),
           cpu_limit: Number(document.getElementById("es-cpu").value),

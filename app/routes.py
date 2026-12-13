@@ -195,7 +195,8 @@ def _sync_server_dns(db: Database, server_id: int) -> dict[str, Any]:
                 (f"{sub}.{pub_domain}", alloc["id"]),
             )
 
-    port = int(alloc["port"]) if alloc else None
+    ext_port = int(srv.get("external_port") or 0)
+    port = ext_port if 1 <= ext_port <= 65535 else (int(alloc["port"]) if alloc else None)
     cf_res = sync_cloudflare_srv(
         settings,
         sub,
@@ -290,6 +291,7 @@ def _fetch_server_bundle(
         "display_address": display_address,
         "direct_address": direct_address,
         "srv_synced": bool(srv.get("cf_srv_record_id")),
+        "external_port": int(srv.get("external_port") or 0),
         "owner_id": srv["owner_id"],
         "owner_username": srv.get("owner_username"),
         "owner_email": srv.get("owner_email"),
@@ -1627,6 +1629,19 @@ class ApiRouter:
                     return err("Subdomain must be 1-32 lowercase letters, numbers, or hyphens", 400)
                 new_sub = raw_sub
 
+            new_ext_port = int(srv.get("external_port") or 0)
+            if "external_port" in body:
+                raw_ep = str(body.get("external_port") or "").strip()
+                if not raw_ep or raw_ep == "0":
+                    new_ext_port = 0
+                else:
+                    try:
+                        new_ext_port = int(raw_ep)
+                    except ValueError:
+                        return err("external_port must be a number between 1 and 65535", 400)
+                    if new_ext_port < 1 or new_ext_port > 65535:
+                        return err("external_port must be between 1 and 65535", 400)
+
             try:
                 with self.db.write() as conn:
                     if new_sub:
@@ -1637,8 +1652,8 @@ class ApiRouter:
                         if dup:
                             return err(f"Address '{new_sub}.{pub_domain or 'domain'}' is already taken", 409)
                     conn.execute(
-                        "UPDATE servers SET name = ?, description = ?, subdomain = ?, updated_at = ? WHERE id = ?",
-                        (new_name, new_desc, new_sub, utc_now(), srv["id"]),
+                        "UPDATE servers SET name = ?, description = ?, subdomain = ?, external_port = ?, updated_at = ? WHERE id = ?",
+                        (new_name, new_desc, new_sub, new_ext_port, utc_now(), srv["id"]),
                     )
             except sqlite3.IntegrityError:
                 return err("That subdomain is already in use", 409)
@@ -2668,6 +2683,19 @@ class ApiRouter:
                             return err("Subdomain must be 1-32 lowercase letters, numbers, or hyphens", 400)
                         new_sub = raw_sub
 
+                    new_ext_port = int(srv.get("external_port") or 0)
+                    if "external_port" in body:
+                        raw_ep = str(body.get("external_port") or "").strip()
+                        if not raw_ep or raw_ep == "0":
+                            new_ext_port = 0
+                        else:
+                            try:
+                                new_ext_port = int(raw_ep)
+                            except ValueError:
+                                return err("external_port must be 1-65535", 400)
+                            if new_ext_port < 1 or new_ext_port > 65535:
+                                return err("external_port must be between 1 and 65535", 400)
+
                     new_alloc_id = body.get("allocation_id")
                     with self.db.write() as conn:
                         if new_sub:
@@ -2692,10 +2720,10 @@ class ApiRouter:
                         conn.execute(
                             """
                             UPDATE servers SET name=?, description=?, owner_id=?, memory_mb=?,
-                                               disk_mb=?, cpu_limit=?, suspended=?, subdomain=?, updated_at=?
+                                               disk_mb=?, cpu_limit=?, suspended=?, subdomain=?, external_port=?, updated_at=?
                             WHERE id=?
                             """,
-                            (name, desc, owner_id, memory_mb, disk_mb, cpu_limit, suspended, new_sub, utc_now(), sid),
+                            (name, desc, owner_id, memory_mb, disk_mb, cpu_limit, suspended, new_sub, new_ext_port, utc_now(), sid),
                         )
                     dns_sync = _sync_server_dns(self.db, sid)
                     updated_srv, _ = get_server_access(self.db, user, sid)
