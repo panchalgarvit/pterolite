@@ -885,6 +885,24 @@ class PteroLiteIntegrationTest(unittest.TestCase):
             )
             self.assertNotIn("198.51.100.77", json.dumps(upd))
 
+            # Verify custom Playit display address overrides display_address and clearing it restores subdomain
+            st, ov_res = http_json(
+                f"{self.panel_url}/api/servers/{srv['id']}/settings",
+                "PUT",
+                {"custom_address": "cheerleader-keno.tun.ply.gg"},
+                token=client_tok,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(ov_res["server"]["display_address"], "cheerleader-keno.tun.ply.gg")
+            st, clr_res = http_json(
+                f"{self.panel_url}/api/servers/{srv['id']}/settings",
+                "PUT",
+                {"custom_address": ""},
+                token=client_tok,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(clr_res["server"]["display_address"], "bedwars.rainyclouds.sryze.cc")
+
         # Verify `_sync_mc_server_properties` forces server-port to match allocation & clears 127.0.0.1 bind
         from node_agent import _sync_mc_server_properties
 

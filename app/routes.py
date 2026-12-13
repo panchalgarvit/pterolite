@@ -236,11 +236,14 @@ def _fetch_server_bundle(
     pub_domain = (settings.get("public_domain") or "").strip().lower().rstrip(".")
     mask_ip = settings.get("mask_node_ip", "1") == "1"
     public_host = _server_public_hostname(srv, settings, domains)
+    custom_addr = str(srv.get("custom_address") or "").strip()
     port = allocs[0]["port"] if allocs else None
     cf_configured = bool((settings.get("cf_api_token") or "").strip() and (settings.get("cf_zone_id") or "").strip())
     srv_active = bool(srv.get("cf_srv_record_id")) or (cf_configured and bool(srv.get("subdomain")) and bool(pub_domain))
 
-    if public_host:
+    if custom_addr:
+        display_address = custom_addr
+    elif public_host:
         if srv_active or port in (None, 25565):
             display_address = public_host
         else:
@@ -248,12 +251,13 @@ def _fetch_server_bundle(
     else:
         display_address = f"{srv.get('node_fqdn')}:{port}" if port else str(srv.get("node_fqdn") or "")
 
-    direct_address = f"{public_host}:{port}" if (public_host and port) else display_address
+    direct_address = custom_addr or (f"{public_host}:{port}" if (public_host and port) else display_address)
+    masked_host = custom_addr or public_host
 
     if mask_ip and not is_admin:
         for a in allocs:
-            a["ip"] = public_host
-        visible_node_fqdn = public_host
+            a["ip"] = masked_host
+        visible_node_fqdn = masked_host
     else:
         visible_node_fqdn = srv.get("node_fqdn")
 
@@ -290,6 +294,7 @@ def _fetch_server_bundle(
         "public_hostname": public_host,
         "display_address": display_address,
         "direct_address": direct_address,
+        "custom_address": custom_addr,
         "srv_synced": bool(srv.get("cf_srv_record_id")),
         "external_port": int(srv.get("external_port") or 0),
         "owner_id": srv["owner_id"],
@@ -1642,6 +1647,8 @@ class ApiRouter:
                     if new_ext_port < 1 or new_ext_port > 65535:
                         return err("external_port must be between 1 and 65535", 400)
 
+            new_custom_addr = str(body.get("custom_address") if "custom_address" in body else (srv.get("custom_address") or "")).strip()
+
             try:
                 with self.db.write() as conn:
                     if new_sub:
@@ -1652,8 +1659,8 @@ class ApiRouter:
                         if dup:
                             return err(f"Address '{new_sub}.{pub_domain or 'domain'}' is already taken", 409)
                     conn.execute(
-                        "UPDATE servers SET name = ?, description = ?, subdomain = ?, external_port = ?, updated_at = ? WHERE id = ?",
-                        (new_name, new_desc, new_sub, new_ext_port, utc_now(), srv["id"]),
+                        "UPDATE servers SET name = ?, description = ?, subdomain = ?, external_port = ?, custom_address = ?, updated_at = ? WHERE id = ?",
+                        (new_name, new_desc, new_sub, new_ext_port, new_custom_addr, utc_now(), srv["id"]),
                     )
             except sqlite3.IntegrityError:
                 return err("That subdomain is already in use", 409)
@@ -2696,6 +2703,8 @@ class ApiRouter:
                             if new_ext_port < 1 or new_ext_port > 65535:
                                 return err("external_port must be between 1 and 65535", 400)
 
+                    new_custom_addr = str(body.get("custom_address") if "custom_address" in body else (srv.get("custom_address") or "")).strip()
+
                     new_alloc_id = body.get("allocation_id")
                     with self.db.write() as conn:
                         if new_sub:
@@ -2720,10 +2729,10 @@ class ApiRouter:
                         conn.execute(
                             """
                             UPDATE servers SET name=?, description=?, owner_id=?, memory_mb=?,
-                                               disk_mb=?, cpu_limit=?, suspended=?, subdomain=?, external_port=?, updated_at=?
+                                               disk_mb=?, cpu_limit=?, suspended=?, subdomain=?, external_port=?, custom_address=?, updated_at=?
                             WHERE id=?
                             """,
-                            (name, desc, owner_id, memory_mb, disk_mb, cpu_limit, suspended, new_sub, new_ext_port, utc_now(), sid),
+                            (name, desc, owner_id, memory_mb, disk_mb, cpu_limit, suspended, new_sub, new_ext_port, new_custom_addr, utc_now(), sid),
                         )
                     dns_sync = _sync_server_dns(self.db, sid)
                     updated_srv, _ = get_server_access(self.db, user, sid)

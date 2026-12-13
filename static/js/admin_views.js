@@ -1132,6 +1132,10 @@ async function openEditServerModal(serverId, loadRouteFn) {
             <div class="kpi-sub">Set your Playit.gg tunnel port so SRV redirects there while keeping local port.</div>
           </div>
         </div>
+        <div class="form-group">
+          <label class="form-label">Playit.gg / Custom Display Address (optional override)</label>
+          <input class="input mono" id="es-custom-addr" value="${esc(s.custom_address || "")}" placeholder="e.g. cheerleader-keno.tun.ply.gg" />
+        </div>
         <div class="grid-3">
           <div class="form-group">
             <label class="form-label">Memory (MB)</label>
@@ -1159,6 +1163,7 @@ async function openEditServerModal(serverId, loadRouteFn) {
         body: {
           name: document.getElementById("es-name").value,
           subdomain: document.getElementById("es-subdomain").value,
+          custom_address: document.getElementById("es-custom-addr").value.trim(),
           allocation_id: allocVal ? Number(allocVal) : undefined,
           external_port: Number(document.getElementById("es-ext-port").value || 0),
           memory_mb: Number(document.getElementById("es-mem").value),

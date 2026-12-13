@@ -178,6 +178,11 @@ export function renderServerDetail() {
               <div class="kpi-sub">${s.srv_synced ? "Cloudflare SRV auto-synced — players can join without entering a port." : "Players connect using this custom hostname."}</div>
             </div>
             <div class="form-group">
+              <label class="form-label">Playit.gg / Custom Display Address (optional override)</label>
+              <input class="input mono" id="ss-custom-addr" value="${esc(s.custom_address || "")}" placeholder="e.g. cheerleader-keno.tun.ply.gg" />
+              <div class="kpi-sub">Shown on your server card and Copy button. Leave blank to display your subdomain.</div>
+            </div>
+            <div class="form-group">
               <label class="form-label">External Tunnel / Playit Port (optional)</label>
               <input class="input mono" type="number" min="0" max="65535" id="ss-ext-port" value="${s.external_port || ""}" placeholder="Same as node port (e.g. Playit assigned port)" />
               <div class="kpi-sub">Set your Playit.gg or NAT external port so Cloudflare SRV routes there cleanly.</div>
@@ -2140,6 +2145,7 @@ function bindServerEvents(onRefreshShell) {
             body: {
               name: document.getElementById("ss-name").value,
               subdomain: document.getElementById("ss-subdomain").value,
+              custom_address: document.getElementById("ss-custom-addr").value.trim(),
               external_port: Number(document.getElementById("ss-ext-port").value || 0),
               description: document.getElementById("ss-desc").value,
             },
