@@ -268,6 +268,39 @@ def sync_cloudflare_srv(
         return {"configured": True, "synced": False, "record_id": existing_record_id, "detail": str(exc)}
 
 
+def ensure_cloudflare_a_record(
+    settings: dict[str, str], host_fqdn: str, ip_addr: str, ttl: int = 60
+) -> dict[str, Any]:
+    """Create or update a DNS-only (unproxied) A record in Cloudflare."""
+    token = (settings.get("cf_api_token") or "").strip()
+    zone_id = (settings.get("cf_zone_id") or "").strip()
+    fqdn = (host_fqdn or "").strip().lower().rstrip(".")
+    ip = (ip_addr or "").strip()
+    if not token or not zone_id or not fqdn or not ip:
+        return {"synced": False, "detail": "Missing Cloudflare credentials, host, or IP"}
+    payload = {
+        "type": "A",
+        "name": fqdn,
+        "content": ip,
+        "ttl": int(ttl),
+        "proxied": False,
+    }
+    try:
+        q = urllib.parse.urlencode({"type": "A", "name": fqdn})
+        existing = _cf_request(token, "GET", f"/zones/{zone_id}/dns_records?{q}")
+        matches = existing.get("result") or []
+        if matches:
+            rec = matches[0]
+            if rec.get("content") == ip and not rec.get("proxied", False):
+                return {"synced": True, "record_id": rec["id"], "fqdn": fqdn, "ip": ip, "unchanged": True}
+            res = _cf_request(token, "PUT", f"/zones/{zone_id}/dns_records/{rec['id']}", payload)
+            return {"synced": True, "record_id": res["result"]["id"], "fqdn": fqdn, "ip": ip}
+        res = _cf_request(token, "POST", f"/zones/{zone_id}/dns_records", payload)
+        return {"synced": True, "record_id": res["result"]["id"], "fqdn": fqdn, "ip": ip}
+    except Exception as exc:
+        return {"synced": False, "detail": str(exc)}
+
+
 def delete_cloudflare_srv(settings: dict[str, str], record_id: str) -> bool:
     """Best-effort delete a Cloudflare SRV record by ID."""
     token = (settings.get("cf_api_token") or "").strip()

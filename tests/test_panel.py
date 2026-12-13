@@ -899,6 +899,30 @@ class PteroLiteIntegrationTest(unittest.TestCase):
             self.assertIn("server-ip=\n", txt)
             self.assertIn("motd=Test", txt)
 
+        # Verify bore_tunnel log parser & Cloudflare A record helper
+        from scripts.bore_tunnel import parse_bore_port
+
+        self.assertEqual(parse_bore_port("\x1b[32mINFO\x1b[0m listening at bore.pub:41289"), 41289)
+        self.assertIsNone(parse_bore_port("connecting to server..."))
+
+        a_calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_cf_a(token: str, method: str, path: str, body: dict | None = None) -> dict:
+            a_calls.append((method, path, body))
+            if method == "GET":
+                return {"success": True, "result": [{"id": "rec_a_1", "content": "147.185.221.216", "proxied": False}]}
+            return {"success": True, "result": {"id": "rec_a_1"}}
+
+        with patch.object(dns_utils, "_cf_request", side_effect=fake_cf_a):
+            ar = dns_utils.ensure_cloudflare_a_record(
+                {"cf_api_token": "tok", "cf_zone_id": "zid"},
+                "play.rainyclouds.sryze.cc",
+                "159.223.110.159",
+            )
+        self.assertTrue(ar["synced"])
+        self.assertEqual(ar["ip"], "159.223.110.159")
+        self.assertTrue(any(c[0] == "PUT" and c[2]["content"] == "159.223.110.159" and not c[2]["proxied"] for c in a_calls))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
