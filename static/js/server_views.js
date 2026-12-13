@@ -881,7 +881,7 @@ async function loadPropertiesPane(onRefreshShell) {
         }
       `;
 
-      document.querySelectorAll(".prop-input").forEach((inp) => {
+      pane.querySelectorAll(".prop-input").forEach((inp) => {
         inp.onchange = () => {
           const k = inp.getAttribute("data-prop-key");
           props[k] = inp.value;
@@ -895,12 +895,12 @@ async function loadPropertiesPane(onRefreshShell) {
         };
       });
 
-      const searchEl = document.getElementById("prop-search-inp");
+      const searchEl = pane.querySelector("#prop-search-inp");
       if (searchEl) {
         searchEl.oninput = () => {
           searchFilter = searchEl.value.trim().toLowerCase();
           draw();
-          const nf = document.getElementById("prop-search-inp");
+          const nf = pane.querySelector("#prop-search-inp");
           if (nf) {
             nf.focus();
             nf.setSelectionRange(nf.value.length, nf.value.length);
@@ -908,7 +908,7 @@ async function loadPropertiesPane(onRefreshShell) {
         };
       }
 
-      const addKeyBtn = document.getElementById("prop-add-key-btn");
+      const addKeyBtn = pane.querySelector("#prop-add-key-btn");
       if (addKeyBtn) {
         addKeyBtn.onclick = async () => {
           const k = await showPrompt("Property key (e.g. accepts-transfers):", "", {
@@ -924,30 +924,34 @@ async function loadPropertiesPane(onRefreshShell) {
         };
       }
 
-      document.getElementById("prop-toggle-raw").onclick = () => {
-        if (showRaw) {
-          const rawArea = document.getElementById("prop-raw-area");
-          if (rawArea) {
-            for (const line of rawArea.value.split("\n")) {
-              const t = line.trim();
-              if (!t || t.startsWith("#") || !t.includes("=")) continue;
-              const idx = t.indexOf("=");
-              const kk = t.slice(0, idx).trim();
-              if (kk) props[kk] = t.slice(idx + 1).trim();
+      const toggleRawBtn = pane.querySelector("#prop-toggle-raw");
+      if (toggleRawBtn) {
+        toggleRawBtn.onclick = () => {
+          if (showRaw) {
+            const rawArea = pane.querySelector("#prop-raw-area");
+            if (rawArea) {
+              for (const line of rawArea.value.split("\n")) {
+                const t = line.trim();
+                if (!t || t.startsWith("#") || !t.includes("=")) continue;
+                const idx = t.indexOf("=");
+                const kk = t.slice(0, idx).trim();
+                if (kk) props[kk] = t.slice(idx + 1).trim();
+              }
             }
           }
-        }
-        showRaw = !showRaw;
-        draw();
-      };
+          showRaw = !showRaw;
+          draw();
+        };
+      }
 
       const saveProps = async (restartAfter) => {
         try {
           const payload = { restart: Boolean(restartAfter) };
           if (showRaw) {
-            payload.raw_text = document.getElementById("prop-raw-area").value;
+            const rawArea = pane.querySelector("#prop-raw-area");
+            payload.raw_text = rawArea ? rawArea.value : "";
           } else {
-            document.querySelectorAll(".prop-input").forEach((inp) => {
+            pane.querySelectorAll(".prop-input").forEach((inp) => {
               props[inp.getAttribute("data-prop-key")] = inp.value;
             });
             payload.properties = props;
@@ -958,21 +962,28 @@ async function loadPropertiesPane(onRefreshShell) {
           });
           Object.assign(props, saveRes.properties || {});
           if (saveRes.restarted) {
+            s.status = "starting";
             toast("Properties saved & server restarting!");
-            if (onRefreshShell) onRefreshShell();
+            if (onRefreshShell) {
+              onRefreshShell();
+              await hydrateServerTab(onRefreshShell);
+              return;
+            }
           } else if (saveRes.needs_restart) {
             toast("Properties saved! Restart the server so changes take effect.");
           } else {
             toast("server.properties saved!");
           }
-          draw();
+          if (pane.isConnected) draw();
         } catch (err) {
           toast(err.message, "err");
         }
       };
 
-      document.getElementById("prop-save-btn").onclick = () => saveProps(false);
-      document.getElementById("prop-save-restart-btn").onclick = () => saveProps(true);
+      const saveBtn = pane.querySelector("#prop-save-btn");
+      if (saveBtn) saveBtn.onclick = () => saveProps(false);
+      const saveRestartBtn = pane.querySelector("#prop-save-restart-btn");
+      if (saveRestartBtn) saveRestartBtn.onclick = () => saveProps(true);
     };
 
     draw();
