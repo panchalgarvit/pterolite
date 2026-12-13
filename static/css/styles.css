@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Rainy Clouds — Nebula Glassmorphism, Floating Dock & Motion Design System
+   Rainy Clouds — Glassmorphism, Floating Dock & Motion Design System
    ========================================================================== */
 
 :root {
@@ -231,8 +231,8 @@ a:hover { text-decoration: underline; }
 /* ==========================================================================
    Nebula Shell & Persistent Centered Floating Dock
    ========================================================================== */
-.shell { display: flex; flex-direction: column; min-height: 100vh; }
-.main-area { flex: 1; min-width: 0; display: flex; flex-direction: column; padding-bottom: 98px; }
+.shell { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; max-width: 100%; }
+.main-area { flex: 1; min-width: 0; max-width: 100%; display: flex; flex-direction: column; padding-bottom: 104px; }
 
 .nebula-dock {
   display: flex;
@@ -331,8 +331,6 @@ a:hover { text-decoration: underline; }
 .role-admin { background: rgba(var(--accent2-rgb), 0.22); color: #c7d2fe; border: 1px solid rgba(var(--accent2-rgb), 0.45); }
 .role-client { background: rgba(var(--accent-rgb), 0.16); color: var(--accent); border: 1px solid rgba(var(--accent-rgb), 0.35); }
 
-.main-area { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-
 /* Announcement Banner */
 .announcement-bar {
   padding: 9px 24px; font-size: 13px; font-weight: 600;
@@ -346,12 +344,16 @@ a:hover { text-decoration: underline; }
 .ann-danger { background: rgba(244, 63, 94, 0.18); color: #fecdd3; }
 
 .topbar {
-  height: 62px; border-bottom: 1px solid var(--border);
+  min-height: 62px; border-bottom: 1px solid var(--border);
   background: var(--bg-glass); backdrop-filter: blur(var(--glass-blur)) saturate(165%);
-  padding: 0 24px; display: flex; align-items: center; justify-content: space-between;
-  gap: 12px; position: sticky; top: 0; z-index: 20;
+  padding: 8px 24px; display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 10px 12px; position: sticky; top: 0; z-index: 20;
 }
-.topbar-title { font-size: 16.5px; font-weight: 700; display: flex; align-items: center; gap: 10px; letter-spacing: -0.015em; }
+.topbar-title {
+  font-size: 16.5px; font-weight: 700; display: flex; align-items: center; gap: 10px;
+  letter-spacing: -0.015em; min-width: 0; flex: 1 1 auto;
+}
+#topbar-title-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .cmd-k-trigger {
   display: inline-flex; align-items: center; gap: 9px;
   background: var(--bg-input); border: 1px solid var(--border); color: var(--text-muted);
@@ -405,6 +407,8 @@ a:hover { text-decoration: underline; }
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 18px;
+  min-width: 0;
+  max-width: 100%;
   position: relative;
   overflow: hidden;
   transition: transform 0.38s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.38s ease, box-shadow 0.38s ease, background 0.38s ease;
@@ -456,8 +460,8 @@ a:hover { text-decoration: underline; }
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-.card-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
-.card-title { font-size: 15px; font-weight: 700; margin: 0; display: flex; align-items: center; gap: 8px; }
+.card-header { display: flex; align-items: center; justify-content: space-between; gap: 10px 12px; margin-bottom: 14px; flex-wrap: wrap; }
+.card-title { font-size: 15px; font-weight: 700; margin: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .kpi-label { font-size: 12px; color: var(--text-muted); font-weight: 500; }
 .kpi-val {
   font-size: 27px; font-weight: 800; margin-top: 4px; letter-spacing: -0.025em;
@@ -753,14 +757,22 @@ tbody tr:hover td { background: rgba(var(--accent-rgb), 0.05); }
 }
 .filter-pill.active, .filter-pill:hover { border-color: rgba(var(--accent-rgb), 0.55); color: #fff; background: rgba(var(--accent-rgb), 0.16); }
 
-.mono { font-family: var(--font-mono); }
+.mono { font-family: var(--font-mono); overflow-wrap: anywhere; }
 .muted { color: var(--text-muted); }
-.flex-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.flex-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.flex-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.flex-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.table-wrap { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.table-wrap .mono { overflow-wrap: normal; }
 .mt-1 { margin-top: 8px; } .mt-2 { margin-top: 14px; } .mt-3 { margin-top: 20px; }
 .empty-state {
   text-align: center; padding: 42px 20px; color: var(--text-muted);
   border: 1px dashed var(--border-bright); border-radius: 14px; background: var(--bg-card);
+}
+
+@media (hover: none) {
+  .dock-btn:hover { transform: none; background: rgba(255, 255, 255, 0.04); border-color: transparent; }
+  .dock-btn.active:hover { background: linear-gradient(135deg, var(--accent), var(--accent-2)); }
+  .dock-btn[data-tip]:hover::after { display: none; }
 }
 
 @media (max-width: 960px) {
@@ -769,8 +781,40 @@ tbody tr:hover td { background: rgba(var(--accent-rgb), 0.05); }
   .grid-4, .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 640px) {
-  .grid-4, .grid-3, .grid-2 { grid-template-columns: 1fr; }
-  .content { padding: 14px; }
-  .cmd-k-trigger span.hide-sm { display: none; }
-  .nebula-dock { max-width: 95vw; overflow-x: auto; }
+  .grid-4, .grid-3, .grid-2 { grid-template-columns: 1fr; gap: 12px; }
+  .hide-sm { display: none !important; }
+  .cmd-k-trigger .kbd { display: none; }
+  .topbar { padding: 10px 14px; min-height: 54px; gap: 8px; }
+  .topbar-title { font-size: 14.5px; gap: 8px; }
+  .user-chip { max-width: 135px; }
+  .announcement-bar { padding: 8px 14px; font-size: 12px; text-align: center; }
+  .content { padding: 12px; }
+  .main-area { padding-bottom: 92px; }
+  .card { padding: 14px; }
+  .card input.input, .card .select { max-width: 100%; }
+  .server-hero { padding: 14px; gap: 12px; }
+  .server-hero > div { min-width: 0; max-width: 100%; }
+  .subnav {
+    flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch;
+    scrollbar-width: none; padding: 6px; gap: 4px;
+  }
+  .subnav::-webkit-scrollbar { display: none; }
+  .subnav-btn { flex-shrink: 0; white-space: nowrap; padding: 7px 11px; font-size: 12.5px; }
+  .terminal-output { height: 290px; font-size: 12px; padding: 10px; }
+  .nebula-dock {
+    bottom: max(12px, env(safe-area-inset-bottom));
+    width: max-content;
+    max-width: calc(100vw - 20px);
+    padding: 6px 8px; gap: 4px; border-radius: 16px;
+    overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none;
+  }
+  .nebula-dock::-webkit-scrollbar { display: none; }
+  .dock-btn { width: 40px; height: 40px; border-radius: 11px; }
+  .auth-wrapper { padding: 14px; }
+  .auth-card { padding: 22px 18px; }
+  .demo-pills { flex-wrap: wrap; }
+  #toast-container { left: 12px; right: 12px; bottom: 82px; }
+  .toast { max-width: none; width: 100%; }
+  .modal-backdrop { padding: 12px; }
+  .modal { padding: 16px; max-height: 88dvh; }
 }

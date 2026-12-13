@@ -574,8 +574,8 @@ function renderServersList() {
   return `
     <div class="card" style="margin-bottom:18px;padding:14px 16px">
       <div class="flex-between">
-        <div class="flex-row" style="flex:1;min-width:240px">
-          <input class="input" id="srv-search" value="${esc(state.serverSearch)}" placeholder="Search servers by name, node, or egg..." style="max-width:280px" />
+        <div class="flex-row" style="flex:1;min-width:0">
+          <input class="input" id="srv-search" value="${esc(state.serverSearch)}" placeholder="Search servers by name, node, or egg..." style="width:100%;max-width:280px" />
           <div class="flex-row">
             ${pill("all", `All (${all.length})`)}
             ${pill("running", `Online (${all.filter((s) => s.status === "running").length})`)}
