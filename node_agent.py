@@ -409,6 +409,7 @@ class ManagedServer:
                     encoding="utf-8",
                     errors="replace",
                     creationflags=creationflags,
+                    start_new_session=(os.name != "nt"),
                 )
             except Exception as exc:
                 self.proc = None
@@ -516,10 +517,16 @@ class ManagedServer:
             {"ts": utc_now(), "stream": "daemon", "text": "[Daemon] Force killing process."},
         )
         try:
-            proc.kill()
+            if os.name != "nt" and hasattr(os, "killpg"):
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
             proc.wait(timeout=2.0)
         except Exception:
-            pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
         with self.lock:
             self.proc = None
             self.status = "offline"
@@ -775,6 +782,19 @@ class NodeAgent:
         server = NodeHTTPServer((self.listen_host, self.listen_port), self)
         print(f"[NodeAgent] Control API listening on http://{self.listen_host}:{self.listen_port}")
         print(f"[NodeAgent] Volumes directory: {self.volumes_dir}")
+
+        def _handle_signal(signum: int, _frame: Any) -> None:
+            print(f"\n[NodeAgent] Received signal {signum}; shutting down child servers...")
+            self._stop_event.set()
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+        for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
+            if sig is not None:
+                try:
+                    signal.signal(sig, _handle_signal)
+                except Exception:
+                    pass
+
         try:
             server.serve_forever()
         except KeyboardInterrupt:
